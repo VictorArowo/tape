@@ -17,15 +17,17 @@ The results sections read JSON from `data/results/`:
   cp results/honest-vs-naive.json site/data/results/
   ```
 
-- `experiment.json`: **real.** The full lab run (200 attempts), copied in:
+- `experiment.json`: **real.** The full lab run (200 attempts). To re-score it from its saved
+  strategies and update the copy here (no model calls; needs the market data):
 
   ```sh
-  cp results/lab/full-1/experiment.json site/data/results/
+  ./results/lab/regenerate.sh
   ```
 
-  Some copy under the scatter chart is written for this run specifically (the note about
-  high-turnover strategies and the buy-and-hold-in-disguise cluster). Revisit it if the
-  run is replaced. Model knowledge cutoffs live in `MODEL_CUTOFFS` in `results.js`.
+  Some copy in this section is written for this run specifically: the notes about high-turnover
+  strategies, the buy-and-hold-in-disguise cluster and the critic's old instructions (`criticNote`
+  in `results.js`). Revisit it if the run is replaced or the engine changes. Model knowledge cutoffs
+  live in `MODEL_CUTOFFS` in `results.js`.
 
   Small real runs can be published with `"pilot": true` added, which shows a
   "Pilot run" badge instead.
