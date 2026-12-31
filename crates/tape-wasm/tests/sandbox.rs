@@ -71,30 +71,24 @@ fn events(bars: usize) -> impl Iterator<Item = Result<MarketEvent, Infallible>> 
     market(bars).into_iter().map(Ok)
 }
 
-/// Builds `guests/sma-cross` for wasm32 once per test run, in its own target
-/// directory so it doesn't contend with the cargo running these tests.
+/// Builds `guests/sma-cross` for wasm32 once per test run, the way its
+/// authors are told to.
 fn sma_cross_wasm() -> &'static [u8] {
     static WASM: OnceLock<Vec<u8>> = OnceLock::new();
     WASM.get_or_init(|| {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let target_dir = root.join("target/guests");
-        let status = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--release",
-                "--quiet",
-                "--target",
-                "wasm32-unknown-unknown",
-            ])
-            .arg("--manifest-path")
-            .arg(root.join("guests/sma-cross/Cargo.toml"))
-            .arg("--target-dir")
-            .arg(&target_dir)
-            .status()
-            .expect("cargo runs");
-        assert!(status.success(), "building the sma-cross guest failed");
-        std::fs::read(target_dir.join("wasm32-unknown-unknown/release/tape_guest_sma_cross.wasm"))
-            .expect("guest was built")
+        let output = Command::new(root.join("guests/build.sh"))
+            .arg("sma-cross")
+            .env("CARGO", env!("CARGO"))
+            .stderr(std::process::Stdio::inherit())
+            .output()
+            .expect("the build script runs");
+        assert!(
+            output.status.success(),
+            "building the sma-cross guest failed"
+        );
+        let path = String::from_utf8(output.stdout).unwrap();
+        std::fs::read(path.trim()).expect("guest was built")
     })
 }
 
@@ -118,6 +112,21 @@ fn a_sandboxed_strategy_matches_its_native_twin_exactly() {
         assert_eq!(sandboxed.run_hash, native.run_hash);
         assert_eq!(sandboxed.strategy, "sma-cross(5,20) [wasm]");
         assert!(guest.fuel_used() > 0);
+    }
+}
+
+#[test]
+fn modules_do_not_carry_local_paths() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let home = std::env::var("HOME").unwrap_or_default();
+    for path in [root.to_str().unwrap(), &home] {
+        let found = sma_cross_wasm()
+            .windows(path.len().max(1))
+            .any(|bytes| bytes == path.as_bytes());
+        assert!(!found, "the module contains {path}");
     }
 }
 

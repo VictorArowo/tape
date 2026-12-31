@@ -3,9 +3,13 @@
 //! The model only ever writes `src/lib.rs`. The manifest is fixed: one
 //! dependency (the guest SDK), no build script, no proc macros of its own,
 //! so nothing the model writes runs on this machine at compile time. Before
-//! compiling, the source is checked for constructs that could smuggle in
+//! compiling, [`check_source`] looks for constructs that could smuggle in
 //! information the backtest must not see, such as file contents embedded
 //! at compile time or hard-coded dates.
+//!
+//! Builds are reproducible as far as Cargo allows: dependencies come from the
+//! committed lockfile of `guests/sma-cross`, and local paths are cut out of
+//! the module.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +18,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+pub use crate::source_check::check_source;
 
 #[derive(Debug, Error)]
 pub enum BuildError {
@@ -27,74 +33,14 @@ pub enum BuildError {
     Io(#[from] std::io::Error),
 }
 
-/// Constructs a strategy may not use, and why.
-const FORBIDDEN: &[(&str, &str)] = &[
-    ("include_str!", "reads files at compile time"),
-    ("include_bytes!", "reads files at compile time"),
-    ("include!", "reads files at compile time"),
-    ("env!", "reads the build environment"),
-    ("option_env!", "reads the build environment"),
-    ("#[path", "loads code from other files"),
-    ("extern crate", "adds dependencies"),
-    ("asm!", "uses inline assembly"),
-    ("unsafe", "uses unsafe code"),
-    ("std::fs", "the sandbox has no files"),
-    ("std::net", "the sandbox has no network"),
-    ("std::process", "the sandbox has no processes"),
-    ("std::env", "the sandbox has no environment"),
-    (
-        "std::time",
-        "the sandbox has no clock; use the bar timestamps",
-    ),
-    ("std::thread", "the sandbox is single-threaded"),
-    ("from_ymd", "hard-codes calendar dates"),
-    (".date()", "conditions on calendar dates"),
-];
-
-/// Checks model-written source before it is compiled. Returns the reason
-/// it was rejected, if it was.
-pub fn check_source(source: &str) -> Result<(), String> {
-    if !source.contains("export_strategy!") {
-        return Err("the strategy must be registered with export_strategy!".into());
-    }
-    for (pattern, why) in FORBIDDEN {
-        if source.contains(pattern) {
-            return Err(format!("`{pattern}` is not allowed ({why})"));
-        }
-    }
-    for line in source.lines() {
-        let code = line.split("//").next().unwrap_or("");
-        let trimmed = code.trim_start();
-        if trimmed.starts_with("mod ") && trimmed.trim_end().ends_with(';') {
-            return Err("strategies must be a single file (`mod name;` loads another)".into());
-        }
-        if trimmed.starts_with("#![") && !trimmed.starts_with("#![allow(") {
-            return Err(format!(
-                "crate attribute `{}` is not allowed",
-                trimmed.trim()
-            ));
-        }
-    }
-    // Absolute timestamps (seconds, milliseconds or nanoseconds since 1970)
-    // all have ten or more digits. Prices and raw fixed-point constants in a
-    // strategy don't need that many, so a literal this long is almost
-    // certainly a date.
-    let mut digits = 0;
-    for c in source.chars() {
-        if c.is_ascii_digit() {
-            digits += 1;
-            if digits >= 10 {
-                return Err(
-                    "integer literals with 10 or more digits look like timestamps and are not allowed; \
-                     use Price/Qty/Money::from_int or from_raw with smaller numbers, or compute large values"
-                        .into(),
-                );
-            }
-        } else if c != '_' {
-            digits = 0;
-        }
-    }
-    Ok(())
+/// The reference guest has the same dependencies as a lab strategy, so its
+/// lockfile serves both once the package is renamed.
+fn lockfile() -> String {
+    const REFERENCE: &str = include_str!("../../../guests/sma-cross/Cargo.lock");
+    REFERENCE.replace(
+        "name = \"tape-guest-sma-cross\"\nversion = \"0.1.0\"",
+        "name = \"tape-lab-guest\"\nversion = \"0.0.0\"",
+    )
 }
 
 /// `$CARGO` when running under cargo, then `cargo` on the PATH, then the
@@ -131,7 +77,21 @@ pub struct GuestBuilder {
     crate_dir: PathBuf,
     target_dir: PathBuf,
     cargo: PathBuf,
+    /// For `CARGO_ENCODED_RUSTFLAGS`.
+    rustflags: String,
     timeout: Duration,
+}
+
+/// Compiler flags that turn local paths in the module (in panic messages)
+/// into `tape/...` and `cargo/...`. Same as `guests/build.sh`.
+fn remap_flags(workspace_root: &Path) -> String {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")));
+    let remap = |from: &Path, to: &str| format!("--remap-path-prefix={}={to}", from.display());
+    let mut flags: Vec<String> = cargo_home.iter().map(|home| remap(home, "cargo")).collect();
+    flags.push(remap(workspace_root, "tape"));
+    flags.join("\u{1f}")
 }
 
 impl GuestBuilder {
@@ -166,7 +126,9 @@ debug = false
 "#
         );
         fs::write(crate_dir.join("Cargo.toml"), manifest)?;
+        fs::write(crate_dir.join("Cargo.lock"), lockfile())?;
         Ok(Self {
+            rustflags: remap_flags(&workspace_root),
             crate_dir,
             target_dir: workspace_root.join("target/lab/build"),
             cargo: find_cargo(),
@@ -220,6 +182,7 @@ debug = false
             .args([
                 "build",
                 "--release",
+                "--locked",
                 "--offline",
                 "--quiet",
                 "--message-format",
@@ -233,6 +196,7 @@ debug = false
             .arg(&self.target_dir)
             .env("PATH", self.child_path())
             .env("CARGO_TERM_COLOR", "never")
+            .env("CARGO_ENCODED_RUSTFLAGS", &self.rustflags)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -281,44 +245,30 @@ debug = false
 mod tests {
     use super::*;
 
-    const OK: &str = "use tape_guest::*;\nstruct S;\nexport_strategy!(S);\n";
-
     #[test]
-    fn accepts_plain_strategies() {
-        assert_eq!(check_source(OK), Ok(()));
-        let with_constants = format!("{OK}const LOT: i64 = 100_000_000; // 1.0 in raw units\n");
-        assert_eq!(check_source(&with_constants), Ok(()));
-    }
-
-    #[test]
-    fn rejects_ways_to_see_the_future() {
-        let cases = [
-            "const DATA: &str = include_str!(\"../../data/test.csv\");",
-            "if bar.open_ts.as_nanos() > 1_735_689_600_000_000_000 { }",
-            "const JAN_2025: i64 = 1735689600;",
-            "let t = Timestamp::from_ymd(2025, 1, 1);",
-            "if bar.close_ts.date().0 == 2025 { }",
-            "let now = std::time::SystemTime::now();",
-        ];
-        for case in cases {
-            let source = format!("{OK}{case}\n");
-            assert!(check_source(&source).is_err(), "should reject: {case}");
-        }
-    }
-
-    #[test]
-    fn rejects_escapes_and_extra_files() {
-        for case in [
-            "unsafe { }",
-            "mod helpers;",
-            "#![no_std]",
-            "extern crate alloc;",
-        ] {
+    fn modules_carry_no_local_paths() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let builder = GuestBuilder::new(&root).unwrap();
+        let source = include_str!("../../../guests/sma-cross/src/lib.rs");
+        let module = builder.build(source).unwrap();
+        let root = root.canonicalize().unwrap();
+        let home = std::env::var("HOME").unwrap_or_default();
+        for path in [root.to_str().unwrap(), &home] {
             assert!(
-                check_source(&format!("{OK}{case}\n")).is_err(),
-                "should reject: {case}"
+                path.is_empty() || !module.windows(path.len()).any(|w| w == path.as_bytes()),
+                "the module contains {path}"
             );
         }
-        assert!(check_source("struct S;").is_err(), "must export a strategy");
+    }
+
+    #[test]
+    fn rejected_source_never_reaches_the_compiler() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let source =
+            "use tape_guest::*;\nconst D: &str = include_str ! (\"x\");\nexport_strategy!(S);";
+        assert!(matches!(
+            GuestBuilder::new(&root).unwrap().build(source),
+            Err(BuildError::Rejected(_))
+        ));
     }
 }

@@ -2193,8 +2193,10 @@ dependencies = [
 name = "tape-lab"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "serde",
  "serde_json",
+ "syn 3.0.6",
  "tape-core",
  "tape-data",
  "tape-engine",
