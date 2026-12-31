@@ -5,7 +5,11 @@
 //! execution, so the page can show both. Equity is sampled hourly.
 //!
 //! `"strategy": "custom"` runs the page's own JavaScript (see
-//! [`crate::custom`]); the result then also carries what it logged.
+//! [`crate::custom`]); the result then also carries what it logged. Such a
+//! run does one of the two backtests at a time, named by `"pass"`, and
+//! returns that half of the result: code that has seen the month once could
+//! remember it, so the page gives each pass its own JavaScript realm and
+//! merges the halves.
 
 use std::convert::Infallible;
 
@@ -44,6 +48,19 @@ pub struct Params {
     pub execution: Execution,
     #[serde(default = "default_cash")]
     pub cash: f64,
+    /// Which backtest to do; both if missing.
+    #[serde(default)]
+    pub pass: Option<Pass>,
+}
+
+/// One of a run's two backtests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Pass {
+    /// With the page's execution settings.
+    Chosen,
+    /// With naive execution, for comparison.
+    Naive,
 }
 
 fn default_cash() -> f64 {
@@ -165,25 +182,51 @@ pub fn run(dataset: &Dataset, params: &Params) -> Result<Value, String> {
 
 /// [`run`], with `custom` making the strategy for `"custom"` runs.
 pub fn run_with(dataset: &Dataset, params: &Params, custom: Custom<'_>) -> Result<Value, String> {
+    match params.pass {
+        Some(Pass::Chosen) => run_chosen(dataset, params, custom),
+        Some(Pass::Naive) => run_naive(dataset, params, custom),
+        None if params.strategy == "custom" => {
+            Err("a custom strategy runs one pass at a time, each in its own realm".into())
+        }
+        None => Ok(merge(
+            run_chosen(dataset, params, custom)?,
+            run_naive(dataset, params, custom)?,
+        )),
+    }
+}
+
+/// Puts a run's two halves together, as `tape-engine.js` does for custom
+/// strategies.
+fn merge(mut chosen: Value, naive: Value) -> Value {
+    if let (Value::Object(all), Value::Object(naive)) = (&mut chosen, naive) {
+        for (key, value) in naive {
+            match (all.get_mut(&key), value) {
+                (Some(Value::Object(stats)), Value::Object(more)) => stats.extend(more),
+                (_, value) => {
+                    all.insert(key, value);
+                }
+            }
+        }
+    }
+    chosen
+}
+
+fn equity(result: &BacktestResult) -> Vec<f64> {
+    result.equity.iter().map(|p| p.equity.to_f64()).collect()
+}
+
+fn total_return(result: &BacktestResult, params: &Params) -> f64 {
+    result.final_equity.to_f64() / params.cash - 1.0
+}
+
+fn run_chosen(dataset: &Dataset, params: &Params, custom: Custom<'_>) -> Result<Value, String> {
     let chosen = backtest(dataset, params, execution(&params.execution)?, custom)?;
     let log = match params.strategy.as_str() {
         "custom" => crate::custom::take_log(),
         _ => Vec::new(),
     };
-    let naive = backtest(dataset, params, ExecutionModel::naive(), custom)?;
-
-    // Both runs see the same bars, so they sample equity at the same times.
     let dates: Vec<String> = chosen.equity.iter().map(|p| p.ts.to_string()).collect();
-    let equity: Vec<f64> = chosen.equity.iter().map(|p| p.equity.to_f64()).collect();
-    let naive_equity: Vec<f64> = naive
-        .equity
-        .iter()
-        .map(|p| p.equity.to_f64())
-        .take(equity.len())
-        .collect();
-    let initial = params.cash;
-    let total = |r: &BacktestResult| r.final_equity.to_f64() / initial - 1.0;
-
+    let equity = equity(&chosen);
     Ok(json!({
         "placeholder": false,
         "engine": concat!("tape ", env!("CARGO_PKG_VERSION")),
@@ -191,10 +234,8 @@ pub fn run_with(dataset: &Dataset, params: &Params, custom: Custom<'_>) -> Resul
         "symbol": dataset.instrument.symbol,
         "events": chosen.events,
         "runHash": chosen.run_hash,
-        "naiveRunHash": naive.run_hash,
         "dates": dates,
         "equity": equity,
-        "naiveEquity": naive_equity,
         // [time in ms, "buy" or "sell", price, quantity]
         "fills": chosen.fills.iter().take(MAX_FILLS).map(|f| json!([
             f.ts.as_nanos() / 1_000_000,
@@ -204,14 +245,27 @@ pub fn run_with(dataset: &Dataset, params: &Params, custom: Custom<'_>) -> Resul
         ])).collect::<Vec<_>>(),
         "log": log,
         "stats": {
-            "totalReturn": total(&chosen),
-            "naiveReturn": total(&naive),
+            "totalReturn": total_return(&chosen, params),
             "maxDrawdown": max_drawdown(&equity),
-            "naiveMaxDrawdown": max_drawdown(&naive_equity),
             "trades": chosen.fills.len(),
-            "naiveTrades": naive.fills.len(),
             "feesPaid": chosen.fees_paid.to_f64(),
             "finalEquity": chosen.final_equity.to_f64(),
+        },
+    }))
+}
+
+fn run_naive(dataset: &Dataset, params: &Params, custom: Custom<'_>) -> Result<Value, String> {
+    let naive = backtest(dataset, params, ExecutionModel::naive(), custom)?;
+    // Both passes see the same bars, so they sample equity at the same
+    // times and share the chosen pass's dates.
+    let equity = equity(&naive);
+    Ok(json!({
+        "naiveRunHash": naive.run_hash,
+        "naiveEquity": equity,
+        "stats": {
+            "naiveReturn": total_return(&naive, params),
+            "naiveMaxDrawdown": max_drawdown(&equity),
+            "naiveTrades": naive.fills.len(),
             "naiveFinalEquity": naive.final_equity.to_f64(),
         },
     }))
@@ -389,11 +443,16 @@ mod tests {
 
     fn run_custom<C: custom::Callbacks + 'static>(make: impl Fn() -> C) -> Value {
         let data = dataset();
-        let params: Params = serde_json::from_str(&params("custom")).unwrap();
-        run_with(&data, &params, &|| {
-            Ok(Box::new(custom::JsStrategy::new(make())) as Box<dyn Strategy>)
-        })
-        .unwrap_or_else(|err| json!({ "error": err }))
+        let mut params: Params = serde_json::from_str(&params("custom")).unwrap();
+        let mut run = |pass| {
+            params.pass = Some(pass);
+            run_with(&data, &params, &|| {
+                Ok(Box::new(custom::JsStrategy::new(make())) as Box<dyn Strategy>)
+            })
+        };
+        run(Pass::Chosen)
+            .and_then(|chosen| Ok(merge(chosen, run(Pass::Naive)?)))
+            .unwrap_or_else(|err| json!({ "error": err }))
     }
 
     #[test]
@@ -529,9 +588,13 @@ mod tests {
     }
 
     #[test]
-    fn custom_runs_need_the_browser() {
-        let out: Value =
-            serde_json::from_str(&run_json(Some(&dataset()), &params("custom"))).unwrap();
-        assert!(out["error"].as_str().unwrap().contains("browser"));
+    fn custom_runs_need_the_browser_and_one_pass_at_a_time() {
+        let run = |params: &str| -> Value {
+            serde_json::from_str(&run_json(Some(&dataset()), params)).unwrap()
+        };
+        let both = params("custom");
+        assert!(run(&both)["error"].as_str().unwrap().contains("one pass"));
+        let one = both.replacen('{', "{\"pass\":\"naive\",", 1);
+        assert!(run(&one)["error"].as_str().unwrap().contains("browser"));
     }
 }
