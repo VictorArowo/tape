@@ -15,8 +15,8 @@ cd "$(dirname "$0")/.."
 OUT="${1:-web/dist}"
 export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH"
 
-cargo build --quiet --release -p tape-web --target wasm32-unknown-unknown
-cargo build --quiet --release -p tape-cli
+cargo build --quiet --release --locked -p tape-web --target wasm32-unknown-unknown
+cargo build --quiet --release --locked -p tape-cli
 mkdir -p "$OUT/data"
 cp target/wasm32-unknown-unknown/release/tape_web.wasm "$OUT/tape.wasm"
 cp web/tape-engine.js web/tape-worker.js web/tape-sandbox.js web/strategies.js "$OUT/"

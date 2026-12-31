@@ -11,12 +11,13 @@ use tape_core::{Instrument, InstrumentId, MarketEvent, Money};
 use tape_data::binance::Period;
 use tape_data::{BarDataset, Fetcher};
 use tape_engine::{Backtest, BacktestConfig, BacktestResult, ExecutionModel};
-use tape_metrics::{Metrics, Periods};
+use tape_metrics::{Metrics, Periods, period_returns};
 use tape_strategies::BuyAndHold;
 
 use crate::manifest::{
     self, EngineInfo, Experiment, Manifest, StrategySpec, describe_data, describe_window,
 };
+use crate::trust::{Trust, assess};
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
 pub enum StrategyName {
@@ -57,6 +58,10 @@ pub struct RunArgs {
     /// Slow moving average length, in bars (sma-cross).
     #[arg(long, default_value_t = 60)]
     slow: usize,
+    /// How many strategies or settings you tried before this one. The best of
+    /// many tries looks good by luck alone, so the verdict depends on it.
+    #[arg(long, default_value_t = 1)]
+    trials: usize,
     /// The compiled strategy to run with `wasm`.
     #[arg(long, required_if_eq("strategy", "wasm"))]
     module: Option<PathBuf>,
@@ -170,6 +175,7 @@ struct Outcome {
     result: BacktestResult,
     metrics: Option<Metrics>,
     benchmark: Option<Metrics>,
+    trust: Trust,
     seconds: f64,
 }
 
@@ -239,6 +245,12 @@ pub fn run(data_dir: &Path, args: RunArgs, periods: Vec<Period>) -> Result<()> {
             label,
             metrics: tape_metrics::compute(&result.equity, Periods::DAILY_24_7),
             benchmark: tape_metrics::compute(&benchmark.equity, Periods::DAILY_24_7),
+            trust: assess(
+                &period_returns(&result.equity, Periods::DAILY_24_7.length),
+                &period_returns(&benchmark.equity, Periods::DAILY_24_7.length),
+                args.trials,
+                Periods::DAILY_24_7,
+            ),
             experiment,
             result,
             seconds,
@@ -250,7 +262,7 @@ pub fn run(data_dir: &Path, args: RunArgs, periods: Vec<Period>) -> Result<()> {
     if let Some(path) = &args.json {
         let results: Vec<_> = outcomes
             .iter()
-            .map(|o| serde_json::json!({ "model": o.label, "experiment_id": o.experiment.id(), "result": o.result, "metrics": o.metrics }))
+            .map(|o| serde_json::json!({ "model": o.label, "experiment_id": o.experiment.id(), "result": o.result, "metrics": o.metrics, "trust": o.trust }))
             .collect();
         fs::write(path, serde_json::to_vec_pretty(&results)?)
             .with_context(|| format!("failed to write {}", path.display()))?;
@@ -309,6 +321,12 @@ fn print_summary(args: &RunArgs, outcomes: &[Outcome]) {
         format!("{:.1}M", o.result.events as f64 / o.seconds / 1e6)
     });
     row("run hash", &|o| o.result.run_hash.clone());
+    println!();
+    // Judge the most realistic run; a naive one can't be trusted by design.
+    let last = outcomes.last().expect("at least one model ran");
+    let total = |o: &Outcome| o.metrics.as_ref().map(|m| m.total_return);
+    let naive = (outcomes.len() > 1).then(|| total(&outcomes[0])).flatten();
+    last.trust.print(total(last), naive);
     println!();
     for o in outcomes {
         println!("experiment {:<11}{}", o.label, o.experiment.id());

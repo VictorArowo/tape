@@ -3,6 +3,7 @@ mod lab;
 mod manifest;
 mod replay;
 mod run;
+mod trust;
 mod web;
 
 use std::path::PathBuf;
@@ -17,7 +18,7 @@ use tape_data::store::{self, Scan};
 #[command(
     name = "tape",
     version,
-    about = "A backtesting engine that doesn't lie"
+    about = "Find out how much to trust a backtest"
 )]
 struct Cli {
     /// Where market data is stored.

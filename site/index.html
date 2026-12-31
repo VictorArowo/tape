@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>tape: a backtesting engine that doesn't lie</title>
-  <meta name="description" content="tape is a backtesting engine for trading strategies that makes the usual mistakes impossible: no look-ahead, realistic fills, real fees, exact accounting. Run it in your browser.">
+  <title>tape: how much should you trust a backtest?</title>
+  <meta name="description" content="tape tells you how much to trust a backtest: whether the trades could have happened, whether luck explains the result, and whether anyone can repeat it. Run it in your browser.">
   <meta name="theme-color" content="#161b36">
-  <meta property="og:title" content="tape: a backtesting engine that doesn't lie">
-  <meta property="og:description" content="A strategy only ever sees what has already happened, and every order fills the way a real exchange would fill it.">
+  <meta property="og:title" content="tape: how much should you trust a backtest?">
+  <meta property="og:description" content="Could those trades have happened? Is it just luck? Can anyone repeat it? tape answers all three.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://tape.victorarowo.com/">
   <meta property="og:site_name" content="tape">
@@ -40,7 +40,7 @@
     <section class="hero">
       <div class="wrap">
         <h1>Most backtests lie.</h1>
-        <p class="lede">tape is a backtesting engine for trading strategies, built to make the usual mistakes impossible. A strategy only ever sees what has already happened, and every order is filled the way a real exchange would fill it: late, at a worse price, and for a fee.</p>
+        <p class="lede">tape tells you how much to trust one. Could those trades really have happened? Would luck alone have done as well? Can anyone else get the same result? It's an open-source engine that answers all three, and often the answer is no.</p>
         <div class="actions">
           <a class="button primary" href="#try">Run a backtest</a>
           <a class="button" href="#experiment">See what the AI found</a>
@@ -318,7 +318,7 @@
           <li>Prices and cash are integers in units of 10<sup>−8</sup>, so 0.1&nbsp;+&nbsp;0.2 is exactly 0.3.</li>
           <li>Timestamps are in nanoseconds, so latency can be modelled below a millisecond.</li>
           <li>Market data comes from Binance's public archive, checked against its published SHA-256 checksums.</li>
-          <li>Every run produces a hash of its fills. Two runs with the same inputs always match.</li>
+          <li>Every run has an ID covering its data, settings, strategy and engine version, and <code>tape replay</code> checks that it still gives exactly the same result.</li>
           <li>AI-written strategies run as WebAssembly with a hard limit on compute and no access to anything outside.</li>
           <li>The same engine compiles to WebAssembly for the demo on this page.</li>
           <li>Tests fail if a single event goes missing or arrives out of order.</li>
@@ -329,7 +329,7 @@
 
   <footer class="site-footer">
     <div class="wrap">
-      <p>tape is built by <a href="https://victorarowo.com">Victor Arowo</a>. <a href="https://victorarowo.com/blog/">Read the write-up</a>.</p>
+      <p>tape is <a href="https://github.com/VictorArowo/tape">open source</a>, built by <a href="https://victorarowo.com">Victor Arowo</a>. Its sister project, <a href="https://kestrel.victorarowo.com">Kestrel</a>, helps you decide whether a trading idea is worth pursuing. <a href="https://victorarowo.com/blog/">Read the write-up</a>.</p>
       <p class="disclaimer">A research project. Nothing here is investment advice.</p>
     </div>
   </footer>

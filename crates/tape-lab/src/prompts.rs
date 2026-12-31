@@ -117,7 +117,7 @@ Timestamp: .as_nanos() -> i64 (nanoseconds since 1970). TimeDelta::from_mins/hou
   Day of week, 0 = Thursday: (bar.close_ts.as_nanos() / TimeDelta::from_days(1).as_nanos()) % 7.
 
 Rules the build enforces (the file is rejected otherwise):
-- No `unsafe`, `include_str!`/`include_bytes!`/`include!`, `env!`, `mod x;`, crate attributes other than #![allow(..)], std::fs/net/process/env/time/thread.
+- No `unsafe`, `include_str!`/`include_bytes!`/`include!`, `env!`, `mod x;`, `macro_rules!` or your own macros, `extern`, crate attributes other than #![allow(..)], std::fs/net/process/env/time/thread.
 - No hard-coded dates: no integer literals with 10 or more digits, no Timestamp::from_ymd, no .date(). The strategy must work on any period.
 - Before submitting, check ctx.open_orders() == 0 (or track your own orders) so you don't pile up duplicate orders.
 - Use ctx.affordable_qty for buys so fees can't overdraw the account.
