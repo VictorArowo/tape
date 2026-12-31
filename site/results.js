@@ -84,8 +84,12 @@ async function honestVsNaive() {
 const LADDER_LABELS = {
   notebook: "Notebook backtest that peeks one bar ahead",
   naive: "Event-driven, but free and instant",
+  latency: "+ 100 ms latency (can't show on one-minute bars)",
   tape: "+ volume limits: tape",
 };
+
+const LATENCY_NOTE =
+  "The 100 ms of latency costs nothing here, and couldn't: one-minute bars don't record the price 100 ms after a bar closes, so the next bar's open stands in for it, which is where an instant order fills too.";
 
 function ladder(section, data) {
   const container = section.querySelector("[data-ladder]");
@@ -123,19 +127,22 @@ function ladder(section, data) {
   });
 
   // Say which step did the damage and which made no difference, from the data.
+  // Latency is left to its own note, whether or not the data has a row for it.
   const steps = data.ladder.slice(1).map((step, i) => ({
+    key: step.key,
     label: step.label.replace(/^\+\s*/, ""),
     before: data.ladder[i].stats.totalReturn,
     after: step.stats.totalReturn,
   }));
   const biggest = steps.reduce((a, b) => (b.before - b.after > a.before - a.after ? b : a));
-  const flat = steps.filter((s) => Math.abs(s.after - s.before) < 0.0005);
+  const flat = steps.filter((s) => s.key !== "latency" && Math.abs(s.after - s.before) < 0.0005);
   let note = `The biggest single change is adding ${biggest.label}, which takes the result from ${fmt.percent(biggest.before)} to ${fmt.percent(biggest.after)}.`;
   if (flat.length) {
     const names = flat.map((s) => s.label.replace(/\s*\(.*\)$/, ""));
     const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
-    note += ` Adding ${list} ${names.length > 1 ? "make" : "makes"} no measurable difference here.`;
+    note += ` Adding ${list} makes no measurable difference here.`;
   }
+  note += ` ${LATENCY_NOTE}`;
   bind(container, { ladderNote: note });
 }
 
