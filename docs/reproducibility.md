@@ -34,7 +34,7 @@ Engine details are recorded when tape is built. Outside a git checkout the commi
 replay says so.
 
 The run's orders, fills and equity go in a compressed file beside the manifest
-(`cross.outputs.jsonl.zst`, about 100 KB per month of one-minute bars). Replay needs it only to show
+(`cross.outputs.jsonl.zst`, 100 to 200 KB per month of one-minute bars). Replay needs it only to show
 where two runs differ, so you can delete it.
 
 ## What replay does
@@ -52,11 +52,13 @@ If the hash is different, replay names the first order, fill or equity point tha
 
 ```
 Error: the replay came out differently
-  recorded  run hash 633396e4a8c9dc5a, final equity 4904.67029604
-  replayed  run hash 1f0a…
-first difference: order 1 at 2024-01-01T00:20:00Z
-  recorded  request {"instrument":1, …}
-  replayed  request {"instrument":1, …}
+  recorded  run hash 1192fdb7bc1801e1, final equity 555.31611706
+  replayed  run hash 56390e03c566e9df, final equity 544.01400626
+first difference: order 3 at 2024-01-01T03:06:00Z
+  recorded  … qty "0.23347" … submitted_at 1704078360000000000
+  replayed  … qty "0.23346" … submitted_at 1704078300000000000
+then: equity point 186 at 2024-01-01T03:06:00Z
+then: fill 3 at 2024-01-01T03:07:00Z
 ```
 
 ## What it proves
@@ -64,15 +66,15 @@ first difference: order 1 at 2024-01-01T00:20:00Z
 A successful replay shows that this engine, given this data, strategy and settings, produces this
 result, and that nothing outside the manifest affected it.
 
-It doesn't show that:
+It doesn't show:
 
-- **the result is meaningful.** An overfitted strategy replays perfectly.
-- **the engine is right.** A bug replays too.
-- **the data is true.** The hashes show that it is the same data, and that it matched Binance's
+- **That the result is meaningful.** An overfitted strategy replays perfectly.
+- **That the engine is right.** A bug replays too.
+- **That the data is true.** The hashes show that it is the same data, and that it matched Binance's
   published checksum when it was downloaded.
-- **the manifest is honest.** Anyone can write a new one with a valid ID. The run hash is 64 bits and
+- **That the manifest is honest.** Anyone can write a new one with a valid ID. The run hash is 64 bits and
   meant to catch accidents, not forgery.
-- **how many other things were tried.** A manifest describes one run, not the search that led to it.
+- **How many other things were tried.** A manifest describes one run, not the search that led to it.
 
 ## Data
 
