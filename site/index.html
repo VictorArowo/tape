@@ -75,7 +75,7 @@
           </div>
           <div class="lie">
             <dt>It buys at the price it just saw.</dt>
-            <dd>By the time an order reaches the exchange, the price has moved on. tape delays every order, fills market orders at the next available price plus slippage, and fills resting limit orders only when the market trades through them.</dd>
+            <dd>By the time an order reaches the exchange, that price is gone. tape delays every order, fills market orders at the next price in the data plus slippage, and fills resting limit orders only when the market trades through them.</dd>
           </div>
           <div class="lie">
             <dt>It trades as much as it likes.</dt>
@@ -105,11 +105,11 @@
           </li>
           <li>
             <span class="t">12:01:00.100</span>
-            <p>The order reaches the exchange after 100&nbsp;ms of latency. The price it was based on is already history.</p>
+            <p>The order reaches the exchange after 100&nbsp;ms of latency. One-minute bars don't record the price at that moment, so tape uses the closest one they have: the next bar's open. It stands in for the real price for any order that arrives within a second of it; a later one waits for the bar after.</p>
           </li>
           <li>
-            <span class="t">Next price</span>
-            <p>It fills at the next bar's open, <span class="num">43,555.01</span>, plus 2&nbsp;bps of slippage: <span class="num">43,563.73</span>. The taker fee is 0.1%, or <span class="num">$4.36</span>.</p>
+            <span class="t">The fill</span>
+            <p>It fills at that open, <span class="num">43,555.01</span>, plus 2&nbsp;bps of slippage: <span class="num">43,563.73</span>. The taker fee is 0.1%, or <span class="num">$4.36</span>.</p>
           </li>
           <li>
             <span class="t">12:02:00.000</span>
@@ -124,12 +124,12 @@
           </thead>
           <tbody>
             <tr><th scope="row">Fill price</th><td class="num">43,555.00</td><td class="num">43,563.73</td></tr>
-            <tr><th scope="row">Based on</th><td>The close it just used to decide</td><td>The next bar's open, plus slippage</td></tr>
-            <tr><th scope="row">Filled at</th><td>12:01:00.000, instantly</td><td>After 100&nbsp;ms of latency</td></tr>
+            <tr><th scope="row">Based on</th><td>The close it just used to decide</td><td>The next bar's open, standing in for the price 100&nbsp;ms later, plus slippage</td></tr>
+            <tr><th scope="row">Order arrives</th><td>12:01:00.000, instantly</td><td>12:01:00.100, after 100&nbsp;ms of latency</td></tr>
             <tr><th scope="row">Fee</th><td class="num">$0.00</td><td class="num">$4.36</td></tr>
           </tbody>
         </table>
-        <p class="note">That's $5.23 worse on a single purchase: 87 cents of price and $4.36 of fees. It looks small. A strategy that trades a few hundred times a month pays it on every trade, on the way in and on the way out.</p>
+        <p class="note">That's $5.23 worse on a single purchase: 87 cents of slippage and $4.36 of fees. The 100&nbsp;ms of latency didn't change the price: on one-minute bars, any delay up to a second gives the same fill. $5.23 looks small. A strategy that trades a few hundred times a month pays something like it on every trade, on the way in and on the way out.</p>
       </div>
     </section>
 
@@ -212,7 +212,7 @@
           <div class="custom" data-for="custom" hidden>
             <div class="custom-bar">
               <label class="field"><span>Start from</span><select name="example"></select></label>
-              <p class="custom-note">Define <code>onBar(bar, ctx)</code>. It runs after each one-minute bar closes and only ever sees bars that already have. The comments in the example list everything <code>ctx</code> can do.</p>
+              <p class="custom-note">Define <code>onBar(bar, ctx)</code>. It runs after each one-minute bar closes and only ever sees bars that already have. The comments in the example list everything <code>ctx</code> can do. There's no clock or network, <code>Math.random()</code> is seeded, and each of the two backtests starts with nothing remembered from the other.</p>
             </div>
             <div class="editor">
               <div class="editor-gutter" aria-hidden="true"></div>
@@ -230,7 +230,7 @@
               <label><input type="radio" name="preset" value="custom"><span>Custom</span></label>
             </div>
             <div class="sliders">
-              <label class="slider"><span>Latency</span><input type="range" name="latency" min="0" max="1000" step="10" value="100"><output data-unit="ms"></output><small class="hint">Matters for tick data, not one-minute bars: an order sent at a bar's close fills at the next bar's open either way.</small></label>
+              <label class="slider"><span>Latency</span><input type="range" name="latency" min="0" max="1000" step="10" value="100"><output data-unit="ms"></output><small class="hint">Matters for tick data, not one-minute bars: with any delay on this slider, an order sent at a bar's close fills at the next bar's open.</small></label>
               <label class="slider"><span>Fees</span><input type="range" name="fees" min="0" max="30" step="0.5" value="10"><output data-unit="bps"></output></label>
               <label class="slider"><span>Slippage</span><input type="range" name="slippage" min="0" max="30" step="0.5" value="2"><output data-unit="bps"></output></label>
               <label class="slider"><span>Share of each bar's volume</span><input type="range" name="participation" min="1" max="100" step="1" value="10"><output data-unit="%"></output><small class="hint">Rarely matters on one-minute bars.</small></label>
