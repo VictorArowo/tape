@@ -11,6 +11,7 @@ use tape_data::binance::Period;
 use tape_engine::ExecutionModel;
 use tape_lab::model::Model;
 use tape_lab::{Budget, GuestBuilder, LabConfig, Market, OpenAi, Scripted};
+use tape_stats::BootstrapConfig;
 use tape_wasm::Limits;
 
 use crate::run::{instrument, load};
@@ -122,6 +123,9 @@ pub struct EvaluateArgs {
     pub warmup_months: usize,
     #[arg(long, default_value = "10000")]
     cash: Money,
+    /// Strategies re-scored at once. The result doesn't depend on it.
+    #[arg(long, default_value_t = 4)]
+    workers: usize,
     /// Where to write the new report. Defaults to
     /// <run>/eval-<test-from>-<test-to>.
     #[arg(long)]
@@ -136,22 +140,51 @@ fn print_summary(report: &tape_lab::Report, out: &Path) {
         "funnel: {} proposed, {} compiled, {} ran, {} passed the critic, {} beat buy-and-hold out of sample",
         f.proposed, f.compiled, f.ran, f.passed_critic, f.beat_buy_hold
     );
-    let sharpe = |s: Option<f64>| s.map_or("n/a".into(), |s| format!("{s:.2}"));
+    let sharpe = |stats: &tape_lab::lab::Stats| {
+        let number = |v: Option<f64>| v.map_or("n/a".into(), |v| format!("{v:.2}"));
+        format!(
+            "{} ± {}",
+            number(stats.sharpe),
+            number(stats.sharpe_std_error)
+        )
+    };
     println!(
-        "buy and hold: Sharpe {} in sample, {} out of sample",
-        sharpe(report.buy_hold_in_sample.sharpe),
-        sharpe(report.buy_hold_out_of_sample.sharpe)
+        "buy and hold: Sharpe {} in sample, {} over {} days out of sample (± one standard error)",
+        sharpe(&report.buy_hold_in_sample),
+        sharpe(&report.buy_hold_out_of_sample),
+        report.test_days
     );
+    if let Some(l) = &report.luck {
+        println!(
+            "best in sample: {} (Sharpe {:.2}); by luck alone the best of these {} strategies averages \
+             {:.2} and does at least as well {:.1}% of the time",
+            l.best,
+            l.best_in_sample_sharpe,
+            l.trials,
+            l.lucky_best_sharpe,
+            l.p_value * 100.0
+        );
+        println!(
+            "left out of the luck test: {} strategies active on fewer than {} days",
+            l.excluded.len(),
+            l.settings.activity.min_active_periods
+        );
+    }
+    if let Some(v) = &report.versus_buy_hold {
+        println!(
+            "does any beat buy and hold? p = {:.3} on return, {:.3} on return beyond market exposure",
+            v.total.p_value, v.beyond_exposure.p_value
+        );
+    }
     if let Some(d) = &report.deflated {
         println!(
-            "best in sample: {} (Sharpe {:.2}); luck alone over {} tries would reach about {:.2}; \
-             deflated Sharpe probability {}",
-            d.best,
-            d.best_in_sample_sharpe,
-            d.trials,
-            d.luck_threshold_sharpe,
+            "deflated Sharpe ratio: {} confidence that {} beats {:.2}, the expected best of {} \
+             independent lucky tries",
             d.probability
-                .map_or("n/a".into(), |p| format!("{:.1}%", p * 100.0))
+                .map_or("n/a".into(), |p| format!("{:.1}%", p * 100.0)),
+            d.best,
+            d.luck_threshold_sharpe,
+            d.trials,
         );
     }
     println!(
@@ -204,11 +237,12 @@ pub fn evaluate(
     });
     let config = LabConfig {
         attempts: 0,
-        workers: 1,
+        workers: args.workers,
         max_repairs: 0,
         initial_cash: args.cash,
         execution: ExecutionModel::realistic(),
         limits: Limits::default(),
+        stats: BootstrapConfig::default(),
         out_dir: out.clone(),
     };
     let report = tape_lab::lab::evaluate(&config, &market, &args.run, &|line: &str| {
@@ -266,6 +300,7 @@ pub fn lab(
         initial_cash: args.cash,
         execution: ExecutionModel::realistic(),
         limits: Limits::default(),
+        stats: BootstrapConfig::default(),
         out_dir: out.clone(),
     };
     let budget = Budget::new(args.budget);

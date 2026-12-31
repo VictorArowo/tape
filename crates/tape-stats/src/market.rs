@@ -26,7 +26,8 @@ pub struct MarketModel {
 impl MarketModel {
     /// Alpha in standard errors. Above about 1.6 is significant at 5%
     /// one-sided for a strategy chosen in advance; the best of many needs
-    /// more. See [`spa`](crate::spa).
+    /// more. See [`spa`](crate::spa). Not finite or meaningful if the
+    /// strategy tracks the benchmark exactly, since the error is then zero.
     pub fn alpha_t(&self) -> f64 {
         self.alpha / self.alpha_std_error
     }

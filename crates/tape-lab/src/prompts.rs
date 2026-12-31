@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 
 use crate::model::Prompt;
 
+/// Fewer fills than this say little about a strategy's rules.
+const MIN_FILLS: usize = 30;
+
 pub struct MarketBrief {
     pub symbol: String,
     pub train_from: String,
@@ -40,7 +43,9 @@ pub fn researcher(brief: &MarketBrief, history: &str) -> Prompt {
          Propose ONE strategy idea at a time. It must be long-only or flat, simple enough to implement \
          in about a hundred lines, and built only from the bars it has seen so far (prices, volumes and \
          the time of day or day of week from bar timestamps). Prefer ideas with an economic reason to \
-         work over pattern-matching. Don't propose buying and holding with a filter that almost never triggers: that is buy-and-hold under another name, and a real strategy should trade at least a few dozen times over the period. Make each idea genuinely different from the ones already tried, \
+         work over pattern-matching. Strategies are judged on alpha: the return left after subtracting \
+         their average exposure to the market (beta) times what the market returned. Earning less than \
+         buying and holding is fine; earning nothing beyond the exposure taken is not. Don't propose buying and holding with a filter that almost never triggers: that is buy-and-hold under another name, and a real strategy should trade at least a few dozen times over the period. Make each idea genuinely different from the ones already tried, \
          and learn from why earlier ideas failed.",
         symbol = brief.symbol,
         from = brief.train_from,
@@ -163,17 +168,29 @@ pub fn repair(system: &str, idea: &Value, code: &str, error: &str) -> Prompt {
     }
 }
 
-pub fn critic(evidence: &str) -> Prompt {
+/// The critic's rule is about return beyond market exposure. Asking a
+/// long-or-flat strategy to out-earn a market that rose several-fold is
+/// close to impossible, and would reject a real edge along with the rest.
+pub fn critic(evidence: &str, min_active_days: usize) -> Prompt {
     let system = format!(
         "You are a skeptical reviewer on a trading desk. Most backtested strategies that look good are \
          overfit, lucky, or only work because of one unusual stretch of data, and your job is to stop \
          those before real money is committed. You never see future data; judge only the evidence given.\n\n\
          {COSTS}\n\n\
-         Pass a strategy only if all of these hold: it is profitable after costs; it performs acceptably \
-         in BOTH halves of the period, not just one; it makes enough trades for the result to mean \
-         something (a handful of trades proves nothing); it beats simply holding, or offers clearly lower \
-         risk for similar return; and its rules are simple, with no suspiciously specific parameters. \
-         Reject anything else, and say plainly why."
+         Judge what the strategy adds beyond owning the market. Alpha is its yearly return minus beta \
+         (its average market exposure) times the market's return; the standard error says how precisely \
+         alpha is known. A strategy that is only invested part of the time will earn less than a market \
+         that rose a lot. That alone is not a reason to reject it, and a high return that comes only from \
+         market exposure is not a reason to pass it.\n\n\
+         Pass a strategy only if all of these hold:\n\
+         - alpha over the whole period, after costs, is at least one standard error above zero;\n\
+         - alpha is above zero in BOTH halves of the period, not just one;\n\
+         - it is active enough to judge: a non-zero return on at least {min_active_days} days, and at \
+         least {MIN_FILLS} fills;\n\
+         - its rules are simple, with no suspiciously specific parameters, and the code does what the \
+         idea says.\n\
+         Passing means it deserves a test on unseen data, not that its edge is proven: how many ideas were \
+         tried is allowed for separately. Reject anything else, and say plainly why."
     );
     Prompt {
         system,
