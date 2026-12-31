@@ -8,19 +8,60 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# `rustup toolchain install` installs what rust-toolchain.toml names, so CI
+# and local builds use the same compiler. --locked makes a build fail, not
+# drift, if a lockfile is out of date.
 jobs:
-  check:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
+      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       # Sandboxed strategies are separate workspaces built for wasm32.
       - run: cargo fmt --manifest-path guests/sma-cross/Cargo.toml --check
-      - run: cargo clippy --manifest-path guests/sma-cross/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo clippy --locked --manifest-path guests/sma-cross/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+
+  # Includes the golden run hashes (crates/tape-cli/tests/golden.rs), which
+  # must be the same on both systems and in the sandbox.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # The lab builds strategies offline.
+      - run: cargo fetch --locked --manifest-path guests/sma-cross/Cargo.toml
+      - run: cargo test --locked --workspace
+
+  # The browser build must give the same results as the native engine. The
+  # same steps as web/build.sh, except that the market data comes from the
+  # copy the site is published with instead of a download.
+  web:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: cargo build --locked --release -p tape-web --target wasm32-unknown-unknown
+      - run: cargo build --locked --release -p tape-cli
+      - name: Assemble web/dist
+        run: |
+          mkdir -p web/dist/data
+          cp target/wasm32-unknown-unknown/release/tape_web.wasm web/dist/tape.wasm
+          cp web/*.js web/*.html web/dist/
+          cp site/engine/data/*.bin web/dist/data/
+      - run: node web/test.mjs

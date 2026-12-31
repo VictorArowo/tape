@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.104"
+hex = "0.4.3"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 tape-core = { version = "0.1.0", path = "../tape-core" }
 tape-data = { version = "0.1.0", path = "../tape-data" }
@@ -20,10 +21,21 @@ tape-engine = { version = "0.1.0", path = "../tape-engine" }
 tape-metrics = { version = "0.1.0", path = "../tape-metrics" }
 tape-stats = { version = "0.1.0", path = "../tape-stats" }
 tape-strategies = { version = "0.1.0", path = "../tape-strategies" }
+serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.11.0"
 tape-wasm = { version = "0.1.0", path = "../tape-wasm" }
 tape-lab = { version = "0.1.0", path = "../tape-lab" }
 tape-web = { version = "0.1.0", path = "../tape-web" }
+
+zstd = "0.14.0"
+
+[build-dependencies]
+hex = "0.4.3"
+sha2 = "0.11.0"
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

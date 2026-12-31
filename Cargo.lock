@@ -2134,7 +2134,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
+ "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tape-core",
  "tape-data",
  "tape-engine",
@@ -2144,6 +2147,8 @@ dependencies = [
  "tape-strategies",
  "tape-wasm",
  "tape-web",
+ "tempfile",
+ "zstd 0.14.0",
 ]
 
 [[package]]
@@ -2194,8 +2199,10 @@ dependencies = [
 name = "tape-lab"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "serde",
  "serde_json",
+ "syn 3.0.6",
  "tape-core",
  "tape-data",
  "tape-engine",
@@ -2236,6 +2243,7 @@ dependencies = [
 name = "tape-wasm"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tape-core",
  "tape-engine",
  "tape-strategies",
