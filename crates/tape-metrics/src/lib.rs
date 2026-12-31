@@ -7,8 +7,21 @@
 //! last equity sample at or before each period boundary. Ratios are
 //! annualized with a periods-per-year figure; crypto trades every day, so
 //! daily data uses 365. The risk-free rate is taken as zero.
+//!
+//! An account whose equity reaches zero or below is ruined: from then on it
+//! is worth nothing, whatever the engine records afterwards. A real broker
+//! would have closed it.
+//!
+//! How much to trust these numbers is a separate question: see
+//! [`tape_stats`].
 
-pub mod deflated;
+/// The deflated Sharpe ratio, from [`tape_stats`].
+pub mod deflated {
+    pub use tape_stats::{
+        deflated_sharpe, expected_max_sharpe, norm_cdf, norm_inv, null_sharpe_variance,
+        probabilistic_sharpe,
+    };
+}
 
 use serde::{Deserialize, Serialize};
 use tape_core::{TimeDelta, Timestamp};
@@ -20,10 +33,15 @@ pub struct Metrics {
     pub end: Timestamp,
     pub initial_equity: f64,
     pub final_equity: f64,
-    /// Final over initial equity, minus one.
+    /// Final over initial equity, minus one; -1 for a ruined account.
     pub total_return: f64,
-    /// Compound annual growth rate. `None` for runs shorter than a day,
-    /// where annualizing would be meaningless.
+    /// When equity first reached zero or below, if it did. `total_return`
+    /// and everything after it count the account as worth nothing from here,
+    /// while `final_equity` is what the engine recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruined_at: Option<Timestamp>,
+    /// Compound annual growth rate, -1 for a ruined account. `None` for runs
+    /// shorter than a day, where annualizing would be meaningless.
     pub annualized_return: Option<f64>,
     pub annualized_volatility: Option<f64>,
     pub sharpe: Option<f64>,
@@ -57,21 +75,44 @@ impl Periods {
 
 const SECONDS_PER_YEAR: f64 = 365.0 * 24.0 * 3600.0;
 
+/// When equity first reached zero or below. An account that starts there
+/// was never funded, which is not the same as being ruined.
+fn ruin(equity: &[EquityPoint]) -> Option<Timestamp> {
+    let funded = equity.first()?.equity.to_f64() > 0.0;
+    equity
+        .iter()
+        .find(|point| funded && point.equity.to_f64() <= 0.0)
+        .map(|point| point.ts)
+}
+
+/// Each sample's time and value, with nothing left after `ruined_at`.
+fn values(
+    equity: &[EquityPoint],
+    ruined_at: Option<Timestamp>,
+) -> impl Iterator<Item = (Timestamp, f64)> {
+    let mut ruined = false;
+    equity.iter().map(move |point| {
+        ruined |= ruined_at == Some(point.ts) && point.equity.to_f64() <= 0.0;
+        let value = if ruined { 0.0 } else { point.equity.to_f64() };
+        (point.ts, value)
+    })
+}
+
 /// Equity at the end of each period, starting with the first sample.
-fn resample(equity: &[EquityPoint], length: TimeDelta) -> Vec<f64> {
+fn resample(curve: &[(Timestamp, f64)], length: TimeDelta) -> Vec<f64> {
     let step = length.as_nanos().max(1);
-    let mut out = vec![equity[0].equity.to_f64()];
-    let mut boundary = (equity[0].ts.as_nanos().div_euclid(step) + 1) * step;
-    let mut last = equity[0].equity.to_f64();
-    for point in &equity[1..] {
-        while point.ts.as_nanos() > boundary {
+    let (start, mut last) = curve[0];
+    let mut out = vec![last];
+    let mut boundary = (start.as_nanos().div_euclid(step) + 1) * step;
+    for (ts, value) in &curve[1..] {
+        while ts.as_nanos() > boundary {
             out.push(last);
             boundary += step;
         }
-        last = point.equity.to_f64();
+        last = *value;
     }
     // The final, possibly partial, period.
-    if equity.len() > 1 {
+    if curve.len() > 1 {
         out.push(last);
     }
     out
@@ -79,14 +120,22 @@ fn resample(equity: &[EquityPoint], length: TimeDelta) -> Vec<f64> {
 
 /// Simple returns over fixed periods: the ones the ratios in [`compute`]
 /// are based on.
+///
+/// Every period is counted, so curves over the same span give series of the
+/// same length. If the account is ruined, that period returns -100% and
+/// every later one 0%. Empty if the account never had any equity.
 pub fn period_returns(equity: &[EquityPoint], length: TimeDelta) -> Vec<f64> {
-    if equity.is_empty() {
+    let curve: Vec<_> = values(equity, ruin(equity)).collect();
+    returns_of(&curve, length)
+}
+
+fn returns_of(curve: &[(Timestamp, f64)], length: TimeDelta) -> Vec<f64> {
+    if curve.first().is_none_or(|(_, value)| *value <= 0.0) {
         return Vec::new();
     }
-    resample(equity, length)
+    resample(curve, length)
         .windows(2)
-        .filter(|w| w[0] > 0.0)
-        .map(|w| w[1] / w[0] - 1.0)
+        .map(|w| if w[0] > 0.0 { w[1] / w[0] - 1.0 } else { 0.0 })
         .collect()
 }
 
@@ -100,20 +149,18 @@ fn std_dev(xs: &[f64]) -> f64 {
     (xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (xs.len() as f64 - 1.0)).sqrt()
 }
 
-fn drawdowns(equity: &[EquityPoint]) -> (f64, TimeDelta) {
-    let mut peak = equity[0].equity.to_f64();
-    let mut peak_ts = equity[0].ts;
+fn drawdowns(curve: &[(Timestamp, f64)]) -> (f64, TimeDelta) {
+    let (mut peak_ts, mut peak) = curve[0];
     let (mut worst, mut longest) = (0.0_f64, TimeDelta::ZERO);
-    for point in equity {
-        let value = point.equity.to_f64();
+    for &(ts, value) in curve {
         if value >= peak {
             peak = value;
-            peak_ts = point.ts;
+            peak_ts = ts;
         } else {
             if peak > 0.0 {
                 worst = worst.max((peak - value) / peak);
             }
-            longest = longest.max(point.ts - peak_ts);
+            longest = longest.max(ts - peak_ts);
         }
     }
     (worst, longest)
@@ -121,41 +168,43 @@ fn drawdowns(equity: &[EquityPoint]) -> (f64, TimeDelta) {
 
 /// Computes statistics for an equity curve. Returns `None` if it's empty.
 pub fn compute(equity: &[EquityPoint], periods: Periods) -> Option<Metrics> {
-    let first = equity.first()?;
-    let last = equity.last()?;
-    let (initial, final_) = (first.equity.to_f64(), last.equity.to_f64());
+    let ruined_at = ruin(equity);
+    let curve: Vec<_> = values(equity, ruined_at).collect();
+    let (start, initial) = *curve.first()?;
+    let (end, last) = *curve.last()?;
     let total_return = if initial > 0.0 {
-        final_ / initial - 1.0
+        last / initial - 1.0
     } else {
         0.0
     };
 
-    let years = (last.ts - first.ts).as_secs_f64() / SECONDS_PER_YEAR;
-    let annualized_return = (years >= 1.0 / 365.0 && initial > 0.0 && final_ > 0.0)
-        .then(|| (final_ / initial).powf(1.0 / years) - 1.0);
+    let years = (end - start).as_secs_f64() / SECONDS_PER_YEAR;
+    let annualized_return =
+        (years >= 1.0 / 365.0 && initial > 0.0).then(|| (last / initial).powf(1.0 / years) - 1.0);
 
-    let returns = period_returns(equity, periods.length);
+    let returns = returns_of(&curve, periods.length);
     let scale = periods.per_year.sqrt();
-    let (annualized_volatility, sharpe, sortino) = if returns.len() >= 2 {
-        let (m, sd) = (mean(&returns), std_dev(&returns));
+    // The Sharpe ratio is `None` when returns differ only by rounding.
+    let sharpe = tape_stats::sharpe(&returns).map(|s| s * scale);
+    let (annualized_volatility, sortino) = if returns.len() >= 2 {
         let downside =
             (returns.iter().map(|r| r.min(0.0).powi(2)).sum::<f64>() / returns.len() as f64).sqrt();
         (
-            Some(sd * scale),
-            (sd > 0.0).then(|| m / sd * scale),
-            (downside > 0.0).then(|| m / downside * scale),
+            Some(std_dev(&returns) * scale),
+            (downside > 0.0 && sharpe.is_some()).then(|| mean(&returns) / downside * scale),
         )
     } else {
-        (None, None, None)
+        (None, None)
     };
 
-    let (max_drawdown, max_drawdown_duration) = drawdowns(equity);
+    let (max_drawdown, max_drawdown_duration) = drawdowns(&curve);
     Some(Metrics {
-        start: first.ts,
-        end: last.ts,
+        start,
+        end,
         initial_equity: initial,
-        final_equity: final_,
+        final_equity: equity.last()?.equity.to_f64(),
         total_return,
+        ruined_at,
         annualized_return,
         annualized_volatility,
         sharpe,
@@ -271,6 +320,56 @@ mod tests {
         .unwrap();
         assert_eq!(m.annualized_return, None);
         assert!(close(m.total_return, 0.01));
+    }
+
+    #[test]
+    fn steady_growth_has_no_risk_despite_rounding() {
+        // 0.1% a day, rounded to 8 decimals: a standard deviation of zero
+        // up to rounding, which used to give a Sharpe ratio in the billions.
+        let values: Vec<f64> = (0..60).map(|i| 10_000.0 * 1.001f64.powi(i)).collect();
+        let m = compute(
+            &curve(&values, TimeDelta::from_days(1)),
+            Periods::DAILY_24_7,
+        )
+        .unwrap();
+        assert_eq!((m.sharpe, m.sortino), (None, None));
+        assert!(m.annualized_volatility.unwrap() < 1e-6);
+    }
+
+    #[test]
+    fn ruin_is_a_total_loss_and_later_periods_still_count() {
+        let mut values = vec![10_000.0, 11_000.0, 12_000.0, 0.0];
+        values.extend([0.0; 60]);
+        let equity = curve(&values, TimeDelta::from_days(1));
+        let m = compute(&equity, Periods::DAILY_24_7).unwrap();
+        assert_eq!(m.total_return, -1.0);
+        assert_eq!(m.annualized_return, Some(-1.0));
+        assert_eq!(m.max_drawdown, 1.0);
+        assert_eq!(m.ruined_at, Some(equity[3].ts));
+        assert_eq!(m.periods, 63);
+        let returns = period_returns(&equity, TimeDelta::from_days(1));
+        assert_eq!(returns[2], -1.0);
+        assert!(returns[3..].iter().all(|r| *r == 0.0));
+        assert!(m.sharpe.unwrap() < 0.0);
+    }
+
+    #[test]
+    fn a_ruined_account_does_not_come_back() {
+        // Equity can pass through zero and recover on paper, because the
+        // engine doesn't model margin calls.
+        for low in [-500.0, 0.0] {
+            let equity = curve(&[1_000.0, low, 2_000.0, 3_000.0], TimeDelta::from_hours(9));
+            let m = compute(&equity, Periods::DAILY_24_7).unwrap();
+            assert_eq!((m.total_return, m.max_drawdown), (-1.0, 1.0));
+            assert_eq!(m.final_equity, 3_000.0, "the record is left as it is");
+            assert_eq!(
+                period_returns(&equity, TimeDelta::from_days(1)),
+                [-1.0, 0.0]
+            );
+        }
+        let unfunded = curve(&[0.0; 5], TimeDelta::from_days(1));
+        let m = compute(&unfunded, Periods::DAILY_24_7).unwrap();
+        assert_eq!((m.total_return, m.ruined_at, m.periods), (0.0, None, 0));
     }
 
     #[test]

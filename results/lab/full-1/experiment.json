@@ -1394,14 +1394,17 @@
       "status": "rejected"
     }
   ],
+  "attempts": 200,
+  "buyHoldInSampleReturn": 4.627,
   "buyHoldInSampleSharpe": 2.02,
-  "buyHoldOutOfSampleSharpe": 0.81,
+  "buyHoldOutOfSampleSharpe": 0.83,
+  "buyHoldOutOfSampleSharpeError": 1.98,
   "deflatedSharpe": {
     "best": "s176",
     "bestInSampleSharpe": 2.14,
-    "luckThresholdSharpe": 4.54,
-    "probability": 0.0,
-    "trials": 188
+    "luckThresholdSharpe": 1.9,
+    "probability": 0.65,
+    "trials": 157
   },
   "examples": [
     {
@@ -1433,6 +1436,17 @@
     "proposed": 200,
     "ran": 199
   },
+  "luck": {
+    "best": "s176",
+    "bestInSampleSharpe": 2.14,
+    "excluded": 42,
+    "luckyBestSharpe": 1.61,
+    "luckyBestSharpeP95": 2.38,
+    "minActiveDays": 60,
+    "neverActive": 11,
+    "pValue": 0.11,
+    "trials": 157
+  },
   "model": "gpt-6-luna",
   "placeholder": false,
   "spentUsd": 1.47,
@@ -1442,8 +1456,23 @@
     "from": "2026-06-01",
     "to": "2026-08-31"
   },
+  "testDays": 92,
   "train": {
     "from": "2023-01-01",
     "to": "2024-12-31"
+  },
+  "versusBuyHold": {
+    "beyondExposure": {
+      "best": "s176",
+      "bestExcessPerYear": 0.277,
+      "pValue": 0.889,
+      "trials": 154
+    },
+    "total": {
+      "best": "s141",
+      "bestExcessPerYear": -0.071,
+      "pValue": 1.0,
+      "trials": 154
+    }
   }
 }

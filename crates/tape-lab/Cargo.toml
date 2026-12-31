@@ -15,6 +15,7 @@ tape-core = { version = "0.1.0", path = "../tape-core" }
 tape-data = { version = "0.1.0", path = "../tape-data" }
 tape-engine = { version = "0.1.0", path = "../tape-engine" }
 tape-metrics = { version = "0.1.0", path = "../tape-metrics" }
+tape-stats = { version = "0.1.0", path = "../tape-stats" }
 tape-wasm = { version = "0.1.0", path = "../tape-wasm" }
 ureq = { version = "3.4.2", features = ["json"] }
 

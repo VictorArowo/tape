@@ -150,24 +150,36 @@ function ladder(section, data) {
 // the test period is safely after anything the model could have memorised.
 const MODEL_CUTOFFS = { "gpt-6-luna": "2026-05-18" };
 
-function monthsBetween(from, to) {
-  const [fy, fm] = from.split("-").map(Number);
-  const [ty, tm] = to.split("-").map(Number);
-  return (ty - fy) * 12 + (tm - fm) + 1;
+// "10%", or "under 1%" where rounding would claim too much.
+function chance(p) {
+  return p < 0.01 ? "under 1%" : `${Math.round(p * 100)}%`;
 }
 
-// The deflated Sharpe probability is the verdict; the thresholds explain it.
-function luckNote(ds) {
-  const tries = `${fmt.count(ds.trials)} tries`;
-  if (ds.probability == null) return "There isn't enough data to judge: the best strategy has fewer than three days of returns.";
-  if (ds.trials === 1) {
-    return ds.probability >= 0.5
-      ? "With only one strategy tried, this reduces to whether its Sharpe ratio is positive at all. It is, but that says little on its own."
-      : "With only one strategy tried, this reduces to whether its Sharpe ratio is positive at all. It isn't.";
-  }
-  if (ds.probability >= 0.95) return `Even after ${tries}, the best strategy's edge is unlikely to be luck. The final exam is the real test.`;
-  if (ds.probability >= 0.5) return `The best strategy did better than luck would predict after ${tries}, but not by a convincing margin.`;
-  return `After ${tries}, the best strategy's training result is about what luck alone would produce.`;
+// Says what the luck test does and doesn't show. A p-value is how often luck
+// does this well, never the chance that the edge is real.
+function luckNote(luck, versus) {
+  const often = `By luck alone, the best of these strategies would do at least this well ${chance(luck.pValue)} of the time.`;
+  const verdict =
+    luck.pValue < 0.05
+      ? "That's rare enough to take seriously, but the final exam is the real test."
+      : "That's too often to call it an edge.";
+  // The luck test asks about making money at all. In a rising market, that
+  // includes strategies that did nothing but own some bitcoin.
+  const beyond = versus?.beyondExposure;
+  if (!beyond) return `${often} ${verdict}`;
+  const market =
+    beyond.pValue < 0.05
+      ? `Taking out what each strategy earned just by owning bitcoin, the strongest result is still unusual: luck would match it ${chance(beyond.pValue)} of the time.`
+      : `Taking out what each strategy earned just by owning bitcoin, the case is ${beyond.pValue > luck.pValue ? "weaker still" : "no stronger"}: luck would match the strongest result ${chance(beyond.pValue)} of the time.`;
+  return `${often} ${verdict} ${market}`;
+}
+
+// Which attempts the luck test covers, so nothing is left out quietly.
+function luckCoverage(luck, attempts, ran) {
+  const text = `Of ${fmt.count(attempts)} attempts, ${fmt.count(ran)} ran and ${fmt.count(luck.trials)} count here.`;
+  if (!luck.excluded) return text;
+  const never = luck.neverActive ? `, including ${fmt.count(luck.neverActive)} that never traded` : "";
+  return `${text} The other ${fmt.count(luck.excluded)} had a non-zero return on fewer than ${fmt.count(luck.minActiveDays)} days of training, too few to judge${never}.`;
 }
 
 async function experiment() {
@@ -223,12 +235,20 @@ async function experiment() {
         : null,
     ariaLabel: `Scatter plot of ${plottable.length} strategies. ${f.beatBuyHold} passed the critic and beat buy-and-hold on unseen data.`,
   });
-  // Scoring above buy-and-hold in a short test is common by chance alone.
   const above = plottable.filter((s) => s.outOfSampleSharpe > bh);
-  const months = monthsBetween(data.test.from, data.test.to);
   values.noiseNote =
     above.length && !f.beatBuyHold
-      ? `${fmt.count(above.length)} of ${fmt.count(plottable.length)} strategies scored above buy-and-hold in the ${months}-month test, but none passed the critic. Over a test that short, with scores this spread out, that's what noise looks like, not an edge.`
+      ? `${fmt.count(above.length)} of ${fmt.count(plottable.length)} strategies scored above buy-and-hold in the final exam, but none of them had passed the critic.`
+      : "";
+  // One standard error, in the same units as the chart.
+  const error = data.buyHoldOutOfSampleSharpeError;
+  values.testNote =
+    error != null
+      ? `The final exam is short: ${fmt.count(data.testDays)} days. Over that time, buy-and-hold's Sharpe ratio of ${fmt.ratio(bh)} is only known to within about ±${fmt.ratio(error)} (one standard error), and each strategy's score is about as uncertain. It can expose a strategy that falls apart, but it can't tell a good one from an average one.`
+      : "";
+  values.criticNote =
+    f.passedCritic === 0 && data.buyHoldInSampleReturn != null
+      ? `The critic passed nothing, partly because of how it was asked. It wanted a strategy that beat holding bitcoin, or cut the risk for a similar return, over a period when bitcoin returned ${fmt.percent(data.buyHoldInSampleReturn)}. A strategy that is sometimes out of the market can hardly do that. The critic's instructions now ask for return beyond market exposure instead; these results are from before that change.`
       : "";
   if (pinned > 0) {
     values.scatterSub += ` ${pinned === 1 ? "One extreme result is" : `${fmt.count(pinned)} extreme results are`} pinned to the edge; hover for the real value.`;
@@ -240,17 +260,17 @@ async function experiment() {
     rows: pool.map((s) => [s.name, statusLabel[s.status] ?? "", fmt.ratio(s.inSampleSharpe), fmt.ratio(s.outOfSampleSharpe)]),
   });
 
-  const ds = data.deflatedSharpe;
-  if (ds) {
+  const luck = data.luck;
+  if (luck) {
     section.querySelector("[data-luck]").hidden = false;
     Object.assign(values, {
-      "luck.best": fmt.ratio(ds.bestInSampleSharpe),
-      "luck.bestLabel": `best Sharpe ratio in training (${pool.find((s) => s.id === ds.best)?.name ?? ds.best})`,
-      "luck.threshold": fmt.ratio(ds.luckThresholdSharpe),
-      "luck.thresholdLabel": `the best of ${fmt.count(ds.trials)} skill-less tries, by luck alone`,
-      "luck.probability":
-        ds.probability == null ? "Not enough data" : ds.probability < 0.005 ? "<1%" : ds.probability > 0.995 ? ">99%" : `${Math.round(ds.probability * 100)}%`,
-      "luck.note": luckNote(ds),
+      "luck.best": fmt.ratio(luck.bestInSampleSharpe),
+      "luck.bestLabel": `best Sharpe ratio in training (${pool.find((s) => s.id === luck.best)?.name ?? luck.best})`,
+      "luck.threshold": fmt.ratio(luck.luckyBestSharpe),
+      "luck.thresholdLabel": `what the best of ${fmt.count(luck.trials)} strategies reaches by luck alone, on average`,
+      "luck.pValue": luck.pValue < 0.01 ? "<1%" : chance(luck.pValue),
+      "luck.note": luckNote(luck, data.versusBuyHold),
+      "luck.coverage": luckCoverage(luck, data.attempts, f.ran ?? f.compiled),
     });
   }
 

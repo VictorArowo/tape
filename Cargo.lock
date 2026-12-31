@@ -2140,6 +2140,7 @@ dependencies = [
  "tape-engine",
  "tape-lab",
  "tape-metrics",
+ "tape-stats",
  "tape-strategies",
  "tape-wasm",
  "tape-web",
@@ -2199,6 +2200,7 @@ dependencies = [
  "tape-data",
  "tape-engine",
  "tape-metrics",
+ "tape-stats",
  "tape-wasm",
  "tempfile",
  "thiserror 2.0.20",
@@ -2212,6 +2214,14 @@ dependencies = [
  "serde",
  "tape-core",
  "tape-engine",
+ "tape-stats",
+]
+
+[[package]]
+name = "tape-stats"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

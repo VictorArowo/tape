@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 tape-core = { version = "0.1.0", path = "../tape-core" }
 tape-engine = { version = "0.1.0", path = "../tape-engine" }
+tape-stats = { version = "0.1.0", path = "../tape-stats" }
 serde.workspace = true
 
 [lints]
