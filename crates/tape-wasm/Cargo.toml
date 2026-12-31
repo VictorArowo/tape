@@ -8,6 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+serde.workspace = true
 thiserror.workspace = true
 tape-core = { version = "0.1.0", path = "../tape-core" }
 tape-engine = { version = "0.1.0", path = "../tape-engine" }

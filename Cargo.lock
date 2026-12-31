@@ -2226,6 +2226,7 @@ dependencies = [
 name = "tape-wasm"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tape-core",
  "tape-engine",
  "tape-strategies",
