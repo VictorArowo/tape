@@ -258,16 +258,25 @@ fn resting_limits_fill_only_against_opposite_aggressors_at_their_price() {
 }
 
 #[test]
-fn marketable_limits_never_fill_worse_than_their_limit() {
+fn limits_never_fill_worse_than_their_limit() {
     let data = bars(&[
         ("100", "100", "100", "100", "50"),
         ("100", "100", "100", "100", "50"),
+        ("99.9", "99.9", "99.9", "99.9", "50"),
     ]);
     let mut execution = ExecutionModel::naive();
-    execution.slippage_ppm = 1_000; // would make the fill 100.10
-    let mut s = Script::default().on(0, OrderRequest::limit(BTC, Side::Buy, q("1"), p("100.05")));
+    execution.slippage_ppm = 1_000; // buying at 100 costs 100.10
+    let limit = |price| OrderRequest::limit(BTC, Side::Buy, q("1"), p(price));
+    // The offer is inside the limit: pay the offer, not the limit.
+    let mut s = Script::default().on(0, limit("100.20"));
+    run(config(execution.clone()), data.clone(), &mut s);
+    assert_eq!(s.fills[0].price, p("100.1"));
+    // The offer is outside it: wait until the market comes to the limit.
+    let mut s = Script::default().on(0, limit("100.05"));
     run(config(execution), data, &mut s);
     assert_eq!(s.fills[0].price, p("100.05"));
+    assert_eq!(s.fills[0].liquidity, Liquidity::Maker);
+    assert_eq!(s.fills[0].ts, t0() + TimeDelta::from_mins(3));
 }
 
 #[test]
@@ -616,6 +625,7 @@ mod properties {
             .prop_map(
                 |(latency_mins, slippage, participation, through)| ExecutionModel {
                     latency: TimeDelta::from_secs(latency_mins * 40),
+                    open_tolerance: TimeDelta::from_secs(1),
                     fees: FeeModel::BINANCE_SPOT,
                     slippage_ppm: slippage,
                     max_bar_participation_ppm: participation,
@@ -655,6 +665,10 @@ mod properties {
             let instrument = btc();
             for fill in &result.fills {
                 let order = &result.orders[(fill.order_id.0 - 1) as usize];
+                // Every fill comes from a bar that opened after the order
+                // arrived, give or take the tolerance.
+                let opened = fill.ts - TimeDelta::from_mins(1);
+                prop_assert!(order.arrived_at.unwrap() <= opened + cfg.execution.open_tolerance);
                 prop_assert_eq!(order.id, fill.order_id);
                 // No fill happens at or before the moment the order was sent.
                 prop_assert!(fill.ts > order.submitted_at);

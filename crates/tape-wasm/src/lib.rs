@@ -7,11 +7,14 @@
 //!   [`tape_core::abi`]. Anything else, including WASI (clock, randomness,
 //!   files, network), makes the module fail to load.
 //! - **Compute.** Every callback gets the same fuel budget, roughly a count
-//!   of WebAssembly instructions. An infinite loop ends the run with a clear
-//!   error instead of hanging it.
-//! - **Memory.** Linear memory is capped; growing past the cap traps.
+//!   of WebAssembly instructions, and the whole run has one too. An infinite
+//!   loop ends the run with a clear error instead of hanging it. Fuel rather
+//!   than wall time, so a run that fits on one machine fits on all of them.
+//! - **Memory.** Linear memory and tables are capped; growing past a cap
+//!   traps. What the module makes the host store is capped as well: its log,
+//!   and the orders it sends.
 //! - **Determinism.** NaNs are canonicalized, threads and relaxed SIMD are
-//!   off, and nothing in the imports varies between runs, so the same module
+//!   off along with every other proposal Rust doesn't compile to, and nothing in the imports varies between runs, so the same module
 //!   on the same data produces the same result on every machine.
 //!
 //! [`WasmStrategy`] implements the engine's `Strategy` trait. Before each
@@ -21,6 +24,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use wasmtime::{
     Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, TypedFunc,
@@ -32,25 +36,40 @@ use tape_core::{
 use tape_engine::{Context, FeeModel, OrderUpdate, Strategy, affordable_qty};
 
 /// Resource limits applied to every sandboxed strategy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     /// Fuel (roughly, WebAssembly instructions) available per callback.
     pub fuel_per_callback: u64,
+    /// Fuel available to all of a run's callbacks together.
+    pub fuel_per_run: u64,
     /// Maximum linear memory, in bytes.
     pub memory_bytes: usize,
+    /// Maximum entries in each WebAssembly table. Tables live outside linear
+    /// memory, so `memory_bytes` doesn't cover them.
+    pub table_elements: usize,
     /// Maximum log output over a whole run, in bytes.
     pub log_bytes: usize,
     /// Maximum orders and cancels in a single callback.
     pub commands_per_callback: usize,
+    /// Maximum orders over a whole run. The engine keeps a record of every
+    /// order, so this bounds the memory a strategy can make it use.
+    pub orders_per_run: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             fuel_per_callback: 10_000_000,
+            // The hungriest published lab strategy needs about 0.9 trillion
+            // over two years of one-minute bars.
+            fuel_per_run: 2_000_000_000_000,
             memory_bytes: 64 << 20,
+            table_elements: 10_000,
             log_bytes: 64 << 10,
             commands_per_callback: 1_000,
+            // One order a minute for almost three years.
+            orders_per_run: 1_500_000,
         }
     }
 }
@@ -111,6 +130,10 @@ struct HostState {
     snapshot: Snapshot,
     outbox: Vec<GuestCommand>,
     commands_per_callback: usize,
+    /// Orders sent in the current callback.
+    submitted: u64,
+    orders_per_run: u64,
+    orders_left: u64,
     log: Vec<String>,
     log_bytes_left: usize,
 }
@@ -146,7 +169,14 @@ fn deterministic_engine() -> Engine {
         .consume_fuel(true)
         .cranelift_nan_canonicalization(true)
         .wasm_threads(false)
-        .wasm_relaxed_simd(false);
+        .wasm_relaxed_simd(false)
+        // Not needed by compiled Rust, and each is one more way to allocate
+        // host memory or depend on the host.
+        .wasm_gc(false)
+        .wasm_function_references(false)
+        .wasm_exceptions(false)
+        .wasm_memory64(false)
+        .wasm_multi_memory(false);
     Engine::new(&config).expect("sandbox engine configuration is valid")
 }
 
@@ -265,14 +295,17 @@ fn build_linker(engine: &Engine) -> Linker<HostState> {
                             state.commands_per_callback
                         )));
                     }
+                    if state.orders_left == 0 {
+                        return Err(trap(format!(
+                            "sent more than {} orders in one run",
+                            state.orders_per_run
+                        )));
+                    }
                     // The engine assigns ids in sequence, so the id this
                     // order will get is known now.
-                    let earlier = state
-                        .outbox
-                        .iter()
-                        .filter(|cmd| matches!(cmd, GuestCommand::Submit(_)))
-                        .count() as u64;
-                    let id = state.snapshot.next_order_id + earlier;
+                    let id = state.snapshot.next_order_id + state.submitted;
+                    state.submitted += 1;
+                    state.orders_left -= 1;
                     state.outbox.push(GuestCommand::Submit(order));
                     Ok(id as i64)
                 },
@@ -304,18 +337,18 @@ fn build_linker(engine: &Engine) -> Linker<HostState> {
                         .and_then(|e| e.into_memory())
                         .ok_or_else(|| trap("module has no memory to log from"))?;
                     let (start, len) = (ptr as u32 as usize, len as u32 as usize);
-                    let bytes = memory
+                    // Truncate before copying: the message can be as large as
+                    // the module's memory, and it can be sent again and again.
+                    let keep = len.min(c.data().log_bytes_left);
+                    let message = memory
                         .data(&c)
                         .get(start..start.saturating_add(len))
-                        .ok_or_else(|| trap("log message is outside the module's memory"))?
-                        .to_vec();
-                    let state = c.data_mut();
-                    let keep = bytes.len().min(state.log_bytes_left);
+                        .ok_or_else(|| trap("log message is outside the module's memory"))?;
                     if keep > 0 {
+                        let line = String::from_utf8_lossy(&message[..keep]).into_owned();
+                        let state = c.data_mut();
                         state.log_bytes_left -= keep;
-                        state
-                            .log
-                            .push(String::from_utf8_lossy(&bytes[..keep]).into_owned());
+                        state.log.push(line);
                     }
                     Ok(())
                 },
@@ -358,6 +391,7 @@ impl Sandbox {
         let state = HostState {
             limits: StoreLimitsBuilder::new()
                 .memory_size(self.limits.memory_bytes)
+                .table_elements(self.limits.table_elements)
                 .instances(1)
                 .memories(1)
                 .tables(4)
@@ -366,6 +400,9 @@ impl Sandbox {
             snapshot: Snapshot::default(),
             outbox: Vec::new(),
             commands_per_callback: self.limits.commands_per_callback,
+            submitted: 0,
+            orders_per_run: self.limits.orders_per_run,
+            orders_left: self.limits.orders_per_run,
             log: Vec::new(),
             log_bytes_left: self.limits.log_bytes,
         };
@@ -451,6 +488,11 @@ fn describe(err: &wasmtime::Error, limits: &Limits) -> String {
                     "went over its memory limit of {} MiB ({cause})",
                     limits.memory_bytes >> 20
                 )
+            } else if cause.contains("growing table") {
+                format!(
+                    "went over its limit of {} table entries ({cause})",
+                    limits.table_elements
+                )
             } else {
                 cause
             }
@@ -519,8 +561,11 @@ impl WasmStrategy {
             return;
         }
         self.snapshot(ctx);
-        self.store.data_mut().outbox.clear();
-        let fuel = self.limits.fuel_per_callback;
+        let state = self.store.data_mut();
+        state.outbox.clear();
+        state.submitted = 0;
+        let fuel_left = self.limits.fuel_per_run.saturating_sub(self.fuel_used);
+        let fuel = self.limits.fuel_per_callback.min(fuel_left);
         let result = self
             .store
             .set_fuel(fuel)
@@ -530,11 +575,18 @@ impl WasmStrategy {
 
         if let Err(err) = result {
             self.failed = true;
-            ctx.abort(format!(
-                "{} {} in {callback}",
-                self.name,
+            // A callback cut short by what was left of the run's budget
+            // didn't overrun its own.
+            let out_of_fuel = matches!(err.downcast_ref::<Trap>(), Some(Trap::OutOfFuel));
+            let reason = if out_of_fuel && fuel < self.limits.fuel_per_callback {
+                format!(
+                    "ran out of its compute budget ({} fuel for the whole run)",
+                    self.limits.fuel_per_run
+                )
+            } else {
                 describe(&err, &self.limits)
-            ));
+            };
+            ctx.abort(format!("{} {reason} in {callback}", self.name));
             return;
         }
         for command in std::mem::take(&mut self.store.data_mut().outbox) {

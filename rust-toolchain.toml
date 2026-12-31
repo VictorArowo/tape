@@ -1,5 +1,7 @@
+# The exact compiler every build uses, here and in CI, so a new Rust release
+# can't change a lint, a build or a result by itself. Change it on purpose.
 [toolchain]
-channel = "stable"
+channel = "1.98.1"
 components = ["clippy", "rustfmt"]
 # Strategies run in a WebAssembly sandbox.
 targets = ["wasm32-unknown-unknown"]

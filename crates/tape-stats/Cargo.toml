@@ -1,0 +1,18 @@
+[package]
+name = "tape-stats"
+description = "How much to trust a backtest: Sharpe ratio uncertainty, luck across many trials, and tests against a benchmark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+# For std's Euler-Mascheroni constant.
+rust-version = "1.94"
+
+# Works on plain return series, so other projects can use it without the
+# rest of tape. Keep it free of workspace dependencies.
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true

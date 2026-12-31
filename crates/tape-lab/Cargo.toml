@@ -8,13 +8,16 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 serde.workspace = true
 serde_json.workspace = true
+syn = { version = "3.0.6", default-features = false, features = ["clone-impls", "full", "parsing", "printing", "visit"] }
 thiserror.workspace = true
 tape-core = { version = "0.1.0", path = "../tape-core" }
 tape-data = { version = "0.1.0", path = "../tape-data" }
 tape-engine = { version = "0.1.0", path = "../tape-engine" }
 tape-metrics = { version = "0.1.0", path = "../tape-metrics" }
+tape-stats = { version = "0.1.0", path = "../tape-stats" }
 tape-wasm = { version = "0.1.0", path = "../tape-wasm" }
 ureq = { version = "3.4.2", features = ["json"] }
 

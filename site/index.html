@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>tape: a backtesting engine that doesn't lie</title>
-  <meta name="description" content="tape is a backtesting engine for trading strategies that makes the usual mistakes impossible: no look-ahead, realistic fills, real fees, exact accounting. Run it in your browser.">
+  <title>tape: how much should you trust a backtest?</title>
+  <meta name="description" content="tape tells you how much to trust a backtest: whether the trades could have happened, whether luck explains the result, and whether anyone can repeat it. Run it in your browser.">
   <meta name="theme-color" content="#161b36">
-  <meta property="og:title" content="tape: a backtesting engine that doesn't lie">
-  <meta property="og:description" content="A strategy only ever sees what has already happened, and every order fills the way a real exchange would fill it.">
+  <meta property="og:title" content="tape: how much should you trust a backtest?">
+  <meta property="og:description" content="Could those trades have happened? Is it just luck? Can anyone repeat it? tape answers all three.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://tape.victorarowo.com/">
   <meta property="og:site_name" content="tape">
@@ -40,7 +40,7 @@
     <section class="hero">
       <div class="wrap">
         <h1>Most backtests lie.</h1>
-        <p class="lede">tape is a backtesting engine for trading strategies, built to make the usual mistakes impossible. A strategy only ever sees what has already happened, and every order is filled the way a real exchange would fill it: late, at a worse price, and for a fee.</p>
+        <p class="lede">tape tells you how much to trust one. Could those trades really have happened? Would luck alone have done as well? Can anyone else get the same result? It's an open-source engine that answers all three, and often the answer is no.</p>
         <div class="actions">
           <a class="button primary" href="#try">Run a backtest</a>
           <a class="button" href="#experiment">See what the AI found</a>
@@ -75,7 +75,7 @@
           </div>
           <div class="lie">
             <dt>It buys at the price it just saw.</dt>
-            <dd>By the time an order reaches the exchange, the price has moved on. tape delays every order, fills market orders at the next available price plus slippage, and fills resting limit orders only when the market trades through them.</dd>
+            <dd>By the time an order reaches the exchange, that price is gone. tape delays every order, fills market orders at the next price in the data plus slippage, and fills resting limit orders only when the market trades through them.</dd>
           </div>
           <div class="lie">
             <dt>It trades as much as it likes.</dt>
@@ -105,11 +105,11 @@
           </li>
           <li>
             <span class="t">12:01:00.100</span>
-            <p>The order reaches the exchange after 100&nbsp;ms of latency. The price it was based on is already history.</p>
+            <p>The order reaches the exchange after 100&nbsp;ms of latency. One-minute bars don't record the price at that moment, so tape uses the closest one they have: the next bar's open. It stands in for the real price for any order that arrives within a second of it; a later one waits for the bar after.</p>
           </li>
           <li>
-            <span class="t">Next price</span>
-            <p>It fills at the next bar's open, <span class="num">43,555.01</span>, plus 2&nbsp;bps of slippage: <span class="num">43,563.73</span>. The taker fee is 0.1%, or <span class="num">$4.36</span>.</p>
+            <span class="t">The fill</span>
+            <p>It fills at that open, <span class="num">43,555.01</span>, plus 2&nbsp;bps of slippage: <span class="num">43,563.73</span>. The taker fee is 0.1%, or <span class="num">$4.36</span>.</p>
           </li>
           <li>
             <span class="t">12:02:00.000</span>
@@ -124,12 +124,12 @@
           </thead>
           <tbody>
             <tr><th scope="row">Fill price</th><td class="num">43,555.00</td><td class="num">43,563.73</td></tr>
-            <tr><th scope="row">Based on</th><td>The close it just used to decide</td><td>The next bar's open, plus slippage</td></tr>
-            <tr><th scope="row">Filled at</th><td>12:01:00.000, instantly</td><td>After 100&nbsp;ms of latency</td></tr>
+            <tr><th scope="row">Based on</th><td>The close it just used to decide</td><td>The next bar's open, standing in for the price 100&nbsp;ms later, plus slippage</td></tr>
+            <tr><th scope="row">Order arrives</th><td>12:01:00.000, instantly</td><td>12:01:00.100, after 100&nbsp;ms of latency</td></tr>
             <tr><th scope="row">Fee</th><td class="num">$0.00</td><td class="num">$4.36</td></tr>
           </tbody>
         </table>
-        <p class="note">That's $5.23 worse on a single purchase: 87 cents of price and $4.36 of fees. It looks small. A strategy that trades a few hundred times a month pays it on every trade, on the way in and on the way out.</p>
+        <p class="note">That's $5.23 worse on a single purchase: 87 cents of slippage and $4.36 of fees. The 100&nbsp;ms of latency didn't change the price: on one-minute bars, any delay up to a second gives the same fill. $5.23 looks small. A strategy that trades a few hundred times a month pays something like it on every trade, on the way in and on the way out.</p>
       </div>
     </section>
 
@@ -212,7 +212,7 @@
           <div class="custom" data-for="custom" hidden>
             <div class="custom-bar">
               <label class="field"><span>Start from</span><select name="example"></select></label>
-              <p class="custom-note">Define <code>onBar(bar, ctx)</code>. It runs after each one-minute bar closes and only ever sees bars that already have. The comments in the example list everything <code>ctx</code> can do.</p>
+              <p class="custom-note">Define <code>onBar(bar, ctx)</code>. It runs after each one-minute bar closes and only ever sees bars that already have. The comments in the example list everything <code>ctx</code> can do. There's no clock or network, <code>Math.random()</code> is seeded, and each of the two backtests starts with nothing remembered from the other.</p>
             </div>
             <div class="editor">
               <div class="editor-gutter" aria-hidden="true"></div>
@@ -230,7 +230,7 @@
               <label><input type="radio" name="preset" value="custom"><span>Custom</span></label>
             </div>
             <div class="sliders">
-              <label class="slider"><span>Latency</span><input type="range" name="latency" min="0" max="1000" step="10" value="100"><output data-unit="ms"></output><small class="hint">Matters for tick data, not one-minute bars: an order sent at a bar's close fills at the next bar's open either way.</small></label>
+              <label class="slider"><span>Latency</span><input type="range" name="latency" min="0" max="1000" step="10" value="100"><output data-unit="ms"></output><small class="hint">Matters for tick data, not one-minute bars: with any delay on this slider, an order sent at a bar's close fills at the next bar's open.</small></label>
               <label class="slider"><span>Fees</span><input type="range" name="fees" min="0" max="30" step="0.5" value="10"><output data-unit="bps"></output></label>
               <label class="slider"><span>Slippage</span><input type="range" name="slippage" min="0" max="30" step="0.5" value="2"><output data-unit="bps"></output></label>
               <label class="slider"><span>Share of each bar's volume</span><input type="range" name="participation" min="1" max="100" step="1" value="10"><output data-unit="%"></output><small class="hint">Rarely matters on one-minute bars.</small></label>
@@ -269,7 +269,7 @@
           <li><strong>Propose.</strong> A researcher agent suggests a trading idea.</li>
           <li><strong>Write.</strong> A coding agent turns it into a strategy, compiled to WebAssembly and run in a sandbox with no clock, network or files.</li>
           <li><strong>Test.</strong> tape backtests it on the training period only.</li>
-          <li><strong>Critique.</strong> A critic agent looks for leaks and overfitting, then sends the strategy back or rejects it.</li>
+          <li><strong>Critique.</strong> A critic agent looks for leaks and overfitting, and passes or rejects the strategy. That verdict is final: there's no second try.</li>
           <li><strong>Final exam.</strong> Every strategy runs once on data no agent has seen, against buy-and-hold. Only strategies the critic passed can count as a success.</li>
         </ol>
 
@@ -285,23 +285,27 @@
         <p class="chart-sub" data-bind="scatterSub">Each dot is a strategy. If backtests told the truth, dots would sit on the diagonal.</p>
         <div class="chart-host" id="experiment-chart"></div>
         <p class="note" data-bind="noiseNote"></p>
-        <p class="note">Strategies that traded a lot lost in both periods. The tight cluster around buy-and-hold's own scores is mostly strategies that barely traded at all: buy-and-hold in disguise. Nothing showed an edge beyond owning bitcoin.</p>
+        <p class="note" data-bind="testNote"></p>
+        <p class="note">Most strategies that traded heavily lost in both periods. The tight cluster around buy-and-hold's own scores is mostly strategies that barely traded at all: buy-and-hold in disguise. No edge beyond owning bitcoin was detected. That isn't proof that none exists.</p>
+
+        <p class="note" data-bind="criticNote"></p>
 
         <div class="luck" data-luck hidden>
           <h3 class="chart-title">Was the best one just lucky?</h3>
-          <p class="chart-sub">Try enough random ideas and one of them will look brilliant in training. This checks the best strategy against what luck alone would produce.</p>
+          <p class="chart-sub">Try enough random ideas and one of them will look brilliant in training. This takes each strategy's average return away, so that none has an edge, then reshuffles history thousands of times to see how good the best one looks anyway.</p>
           <div class="luck-figures">
             <div class="figure"><span class="figure-value" data-bind="luck.best"></span><span class="figure-label" data-bind="luck.bestLabel">best Sharpe ratio in training</span></div>
-            <div class="figure"><span class="figure-value" data-bind="luck.threshold"></span><span class="figure-label" data-bind="luck.thresholdLabel">what luck alone would reach</span></div>
-            <div class="figure"><span class="figure-value" data-bind="luck.probability"></span><span class="figure-label">chance the edge is real</span></div>
+            <div class="figure"><span class="figure-value" data-bind="luck.threshold"></span><span class="figure-label" data-bind="luck.thresholdLabel">what the best reaches by luck alone, on average</span></div>
+            <div class="figure"><span class="figure-value" data-bind="luck.pValue"></span><span class="figure-label">how often luck alone does at least this well</span></div>
           </div>
           <p class="note" data-bind="luck.note"></p>
+          <p class="note" data-bind="luck.coverage"></p>
         </div>
 
         <h3 class="chart-title">From the lab notebook</h3>
         <ul class="notebook" data-bind-list="examples"></ul>
 
-        <p>Every attempt was counted, because trying hundreds of ideas and keeping the best one is its own kind of cheating. And every result is reproducible: re-running all of the strategies from their saved WebAssembly gave bit-identical results.</p>
+        <p>Trying hundreds of ideas and keeping the best one is its own kind of cheating, so rejected strategies count in the luck test too. And every result can be reproduced: re-running the strategies from their saved WebAssembly gives bit-identical results. <a href="https://github.com/VictorArowo/tape/blob/main/docs/statistics.md">How the statistics work</a>.</p>
         <p class="run-meta" data-bind="runMeta"></p>
       </div>
     </section>
@@ -314,7 +318,7 @@
           <li>Prices and cash are integers in units of 10<sup>−8</sup>, so 0.1&nbsp;+&nbsp;0.2 is exactly 0.3.</li>
           <li>Timestamps are in nanoseconds, so latency can be modelled below a millisecond.</li>
           <li>Market data comes from Binance's public archive, checked against its published SHA-256 checksums.</li>
-          <li>Every run produces a hash of its fills. Two runs with the same inputs always match.</li>
+          <li>Every run has an ID covering its data, settings, strategy and engine version, and <code>tape replay</code> checks that it still gives exactly the same result.</li>
           <li>AI-written strategies run as WebAssembly with a hard limit on compute and no access to anything outside.</li>
           <li>The same engine compiles to WebAssembly for the demo on this page.</li>
           <li>Tests fail if a single event goes missing or arrives out of order.</li>
@@ -325,7 +329,7 @@
 
   <footer class="site-footer">
     <div class="wrap">
-      <p>tape is built by <a href="https://victorarowo.com">Victor Arowo</a>. <a href="https://victorarowo.com/blog/">Read the write-up</a>.</p>
+      <p>tape is <a href="https://github.com/VictorArowo/tape">open source</a>, built by <a href="https://victorarowo.com">Victor Arowo</a>. Its sister project, <a href="https://kestrel.victorarowo.com">Kestrel</a>, helps you decide whether a trading idea is worth pursuing. <a href="https://victorarowo.com/blog/">Read the write-up</a>.</p>
       <p class="disclaimer">A research project. Nothing here is investment advice.</p>
     </div>
   </footer>

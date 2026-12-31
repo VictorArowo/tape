@@ -24,8 +24,14 @@ pub trait Strategy {
     fn on_start(&mut self, _ctx: &mut Context<'_>) {}
 
     /// Called for every market event, after any fills it caused have been
-    /// applied and reported.
+    /// applied and reported. When several instruments have events at the same
+    /// instant, all of them are already reflected in prices and positions.
     fn on_market(&mut self, ctx: &mut Context<'_>, event: &MarketEvent);
+
+    /// Called once per instant, after [`on_market`](Self::on_market) has run
+    /// for each of its events (at most one per instrument). Portfolio
+    /// strategies that compare instruments should decide here.
+    fn on_step(&mut self, _ctx: &mut Context<'_>, _events: &[MarketEvent]) {}
 
     fn on_fill(&mut self, _ctx: &mut Context<'_>, _fill: &Fill) {}
 

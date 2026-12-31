@@ -17,15 +17,17 @@ The results sections read JSON from `data/results/`:
   cp results/honest-vs-naive.json site/data/results/
   ```
 
-- `experiment.json`: **real.** The full lab run (200 attempts), copied in:
+- `experiment.json`: **real.** The full lab run (200 attempts). To re-score it from its saved
+  strategies and update the copy here (no model calls; needs the market data):
 
   ```sh
-  cp results/lab/full-1/experiment.json site/data/results/
+  ./results/lab/regenerate.sh
   ```
 
-  Some copy under the scatter chart is written for this run specifically (the note about
-  high-turnover strategies and the buy-and-hold-in-disguise cluster). Revisit it if the
-  run is replaced. Model knowledge cutoffs live in `MODEL_CUTOFFS` in `results.js`.
+  Some copy in this section is written for this run specifically: the notes about high-turnover
+  strategies, the buy-and-hold-in-disguise cluster and the critic's old instructions (`criticNote`
+  in `results.js`). Revisit it if the run is replaced or the engine changes. Model knowledge cutoffs
+  live in `MODEL_CUTOFFS` in `results.js`.
 
   Small real runs can be published with `"pilot": true` added, which shows a
   "Pilot run" badge instead.
@@ -34,18 +36,23 @@ The results sections read JSON from `data/results/`:
 
 The "Run a backtest" demo runs tape's real engine, compiled to WebAssembly, in `engine/`:
 `tape.wasm`, the `tape-engine.js` loader, `tape-worker.js` (every run happens in a Web
-Worker, stopped after 10 seconds), `strategies.js` (the editor's example strategies), and
-one data file per month of 2024 in `engine/data/` (loaded on first use). The four code
-files must be copied together. Rebuild them from the repo root with:
+Worker, stopped after 10 seconds), `tape-sandbox.js` (locks down the worker a visitor's own
+strategy runs in), `strategies.js` (the editor's example strategies), and one data file per
+month of 2024 in `engine/data/` (loaded on first use). The five code files must be copied
+together. Rebuild them from the repo root, then check them, with:
 
 ```sh
 ./web/build.sh site/engine
+node web/test.mjs site/engine
 ```
 
 Visitors' own strategies ("Write your own") only run from the editor, when they press Run.
 Never load strategy code from a URL and run it automatically.
 
-`engine/check.html` is a self-test page the build writes; it's gitignored so it isn't deployed.
+`engine/check.html` is a self-test page the build writes, with `engine/attacks.js`, the
+strategies that try to cheat. Open it in each browser you care about: isolation depends on
+the browser, and a custom strategy is refused if it can't be set up. Both files are
+gitignored so they aren't deployed.
 
 Do not launch the site while any placeholder flag is visible.
 
