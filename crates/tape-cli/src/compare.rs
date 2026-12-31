@@ -8,9 +8,11 @@
 //! 2. the engine with naive execution (next-bar fills, no costs),
 //! 3. plus exchange fees,
 //! 4. plus slippage,
-//! 5. plus latency,
-//! 6. plus volume limits and trade-through for resting orders, which is
-//!    the full realistic model.
+//! 5. the full realistic model, which adds volume limits, trade-through for
+//!    resting orders and latency.
+//!
+//! Latency has no rung of its own: it is 100 ms, and bars can't show what
+//! happened within them, so on its own it couldn't change a result here.
 //!
 //! With `--json`, writes the result in the format the project site reads.
 
@@ -26,7 +28,7 @@ use tape_engine::{Backtest, BacktestConfig, BacktestResult, ExecutionModel, FeeM
 use tape_metrics::{Metrics, Periods};
 use tape_strategies::{BuyAndHold, SmaCross, notebook};
 
-use crate::run::{instrument, load, money, pct, ratio};
+use crate::run::{events, instrument, money, open_dataset, pct, ratio};
 
 #[derive(Args)]
 pub struct CompareArgs {
@@ -73,27 +75,33 @@ fn ladder() -> Vec<(&'static str, &'static str, ExecutionModel)> {
         slippage_ppm: ExecutionModel::realistic().slippage_ppm,
         ..fees.clone()
     };
-    let latency = ExecutionModel {
-        latency: ExecutionModel::realistic().latency,
-        ..slippage.clone()
-    };
-    let realistic = ExecutionModel::realistic();
-    let volume = ExecutionModel {
-        max_bar_participation_ppm: realistic.max_bar_participation_ppm,
-        require_trade_through: realistic.require_trade_through,
-        ..latency.clone()
-    };
-    assert_eq!(
-        volume, realistic,
-        "the ladder must end at the realistic model"
-    );
     vec![
         ("naive", "Engine, naive execution", naive),
         ("fees", "+ 0.1% exchange fees", fees),
         ("slippage", "+ 0.02% slippage", slippage),
-        ("latency", "+ 100 ms latency", latency),
-        ("tape", "+ volume limits (realistic)", volume),
+        (
+            "tape",
+            "+ volume limits (realistic)",
+            ExecutionModel::realistic(),
+        ),
     ]
+}
+
+/// How to say an interval in a sentence: `one-minute`, `15-minute`.
+fn interval_words(interval: &str) -> String {
+    let digits = interval.find(|c: char| !c.is_ascii_digit()).unwrap_or(0);
+    let (count, unit) = interval.split_at(digits);
+    let unit = match unit {
+        "s" => "second",
+        "m" => "minute",
+        "h" => "hour",
+        "d" => "day",
+        "w" => "week",
+        "mo" => "month",
+        other => other,
+    };
+    let count = if count == "1" { "one" } else { count };
+    format!("{count}-{unit}")
 }
 
 fn to_points(result: &BacktestResult) -> Vec<(Timestamp, f64)> {
@@ -143,7 +151,8 @@ pub fn compare(data_dir: &Path, args: CompareArgs, periods: Vec<Period>) -> Resu
     let initial = args.cash.to_f64();
     let mut rungs = Vec::new();
 
-    let closes: Vec<(Timestamp, Price)> = load(data_dir, &args.symbol, &args.interval, &periods)?
+    let dataset = open_dataset(data_dir, &args.symbol, &args.interval, &periods)?;
+    let closes: Vec<(Timestamp, Price)> = events(&dataset)?
         .filter_map(|event| match event {
             Ok(MarketEvent::Bar(bar)) => Some(Ok((bar.close_ts, bar.close))),
             Ok(_) => None,
@@ -172,7 +181,7 @@ pub fn compare(data_dir: &Path, args: CompareArgs, periods: Vec<Period>) -> Resu
         let result = backtest
             .run(
                 &mut SmaCross::new(id, args.fast, args.slow),
-                load(data_dir, &args.symbol, &args.interval, &periods)?,
+                events(&dataset)?,
             )
             .with_context(|| format!("backtest failed at rung {key}"))?;
         let equity = to_points(&result);
@@ -188,17 +197,16 @@ pub fn compare(data_dir: &Path, args: CompareArgs, periods: Vec<Period>) -> Resu
     }
 
     let benchmark = Backtest::new(config(ExecutionModel::realistic()), [instrument])
-        .run(
-            &mut BuyAndHold::new(id),
-            load(data_dir, &args.symbol, &args.interval, &periods)?,
-        )
+        .run(&mut BuyAndHold::new(id), events(&dataset)?)
         .context("buy-and-hold benchmark failed")?;
     let benchmark_equity = to_points(&benchmark);
     let benchmark_metrics = metrics_of(&benchmark_equity)?;
 
     let strategy = format!(
-        "Moving-average crossover ({} and {} one-minute bars)",
-        args.fast, args.slow
+        "Moving-average crossover ({} and {} {} bars)",
+        args.fast,
+        args.slow,
+        interval_words(&args.interval)
     );
     // Bars are stamped at their close, so the last one closes at midnight
     // after the final day; step back a nanosecond to name that day.
@@ -306,8 +314,9 @@ pub fn compare(data_dir: &Path, args: CompareArgs, periods: Vec<Period>) -> Resu
             "stats": all_stats,
             "ladder": ladder,
             "generatedBy": format!(
-                "tape compare --symbol {} --from {} --to {} --fast {} --slow {} --cash {}",
+                "tape compare --symbol {} --interval {} --from {} --to {} --fast {} --slow {} --cash {}",
                 args.symbol,
+                args.interval,
                 args.from,
                 args.to.as_deref().unwrap_or(&args.from),
                 args.fast,
@@ -334,6 +343,22 @@ mod tests {
         let rungs = ladder();
         assert_eq!(rungs.last().unwrap().2, ExecutionModel::realistic());
         assert_eq!(rungs[0].2, ExecutionModel::naive());
+    }
+
+    #[test]
+    fn every_rung_changes_the_model() {
+        let rungs = ladder();
+        for pair in rungs.windows(2) {
+            assert_ne!(pair[0].2, pair[1].2, "{} changes nothing", pair[1].0);
+        }
+    }
+
+    #[test]
+    fn intervals_are_named_as_they_are() {
+        assert_eq!(interval_words("1m"), "one-minute");
+        assert_eq!(interval_words("15m"), "15-minute");
+        assert_eq!(interval_words("4h"), "4-hour");
+        assert_eq!(interval_words("1mo"), "one-month");
     }
 
     #[test]

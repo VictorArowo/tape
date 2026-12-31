@@ -1,5 +1,7 @@
 mod compare;
 mod lab;
+mod manifest;
+mod replay;
 mod run;
 mod web;
 
@@ -9,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use tape_data::Fetcher;
 use tape_data::binance::{ArchiveFile, Dataset, Period};
-use tape_data::store::{self, FileInfo};
+use tape_data::store::{self, Scan};
 
 #[derive(Parser)]
 #[command(
@@ -31,8 +33,10 @@ enum Command {
     /// Download and inspect market data.
     #[command(subcommand)]
     Data(DataCommand),
-    /// Backtest a reference strategy on stored data.
+    /// Backtest a strategy on stored data.
     Run(run::RunArgs),
+    /// Run a recorded experiment again and check it comes out the same.
+    Replay(replay::ReplayArgs),
     /// Show how much of a strategy's backtest survives realistic
     /// execution, one assumption at a time.
     Compare(compare::CompareArgs),
@@ -82,7 +86,8 @@ enum DataCommand {
     /// Download monthly files from Binance's public archive and convert
     /// them to Parquet. Files already on disk are reused.
     Fetch(FetchArgs),
-    /// Show what a stored Parquet file contains.
+    /// Read stored Parquet files in full: what they contain, where it came
+    /// from, and any gaps or irregular bars.
     Info { paths: Vec<PathBuf> },
 }
 
@@ -102,6 +107,10 @@ struct FetchArgs {
     /// Fetch aggregated trades instead of bars. Much larger files.
     #[arg(long)]
     trades: bool,
+    /// Convert files again even if they are already stored, for example to
+    /// record where data fetched by an older version came from.
+    #[arg(long)]
+    refresh: bool,
 }
 
 fn parse_month(s: &str) -> Result<(i32, u32)> {
@@ -135,18 +144,38 @@ fn months(from: (i32, u32), to: (i32, u32)) -> Result<Vec<Period>> {
     Ok(out)
 }
 
-fn print_info(info: &FileInfo) {
+fn print_scan(scan: &Scan) {
+    let info = &scan.info;
     let span = match info.span {
         Some((first, last)) => format!("{first} → {last}"),
         None => "empty".to_owned(),
     };
     println!(
-        "{}  {:?} {}  {} rows  {span}",
+        "{}  {:?} {}{}  {} rows  {span}",
         info.path.display(),
         info.kind,
         info.symbol,
+        info.interval
+            .as_ref()
+            .map_or(String::new(), |interval| format!(" {interval}")),
         info.rows
     );
+    let hashed = if info.rows_sha256.is_some() {
+        "matches the recorded hash"
+    } else {
+        "computed now; none was recorded"
+    };
+    println!("  rows     sha256 {}  ({hashed})", scan.rows_sha256);
+    match (&info.source_url, &info.archive_sha256) {
+        (Some(url), Some(sha)) => {
+            println!("  source   {url}");
+            println!("  archive  sha256 {sha}");
+        }
+        _ => println!("  source   not recorded; `tape data fetch --refresh` adds it"),
+    }
+    for note in scan.quality.notes() {
+        println!("  note     {note}");
+    }
 }
 
 fn fetch(data_dir: PathBuf, args: FetchArgs) -> Result<()> {
@@ -157,6 +186,9 @@ fn fetch(data_dir: PathBuf, args: FetchArgs) -> Result<()> {
         .map(parse_month)
         .transpose()?
         .unwrap_or(from);
+    if !args.trades {
+        tape_data::binance::interval_length(&args.klines).map_err(anyhow::Error::msg)?;
+    }
     let dataset = if args.trades {
         Dataset::AggTrades
     } else {
@@ -168,10 +200,13 @@ fn fetch(data_dir: PathBuf, args: FetchArgs) -> Result<()> {
     for period in months(from, to)? {
         let file = ArchiveFile::new(&args.symbol, dataset.clone(), period);
         eprintln!("fetching {}", file.stem());
-        let info = fetcher
-            .ingest(&file)
-            .with_context(|| format!("failed to fetch {}", file.stem()))?;
-        print_info(&info);
+        let info = if args.refresh {
+            fetcher.rebuild(&file)
+        } else {
+            fetcher.ingest(&file)
+        }
+        .with_context(|| format!("failed to fetch {}", file.stem()))?;
+        print_scan(&store::scan(&info.path, Some(&file))?);
     }
     Ok(())
 }
@@ -185,6 +220,7 @@ fn main() -> Result<()> {
             let to = args.to().map(parse_month).transpose()?.unwrap_or(from);
             run::run(&cli.data_dir, args, months(from, to)?)
         }
+        Command::Replay(args) => replay::replay(&cli.data_dir, &args),
         Command::Lab(LabCommand::Run(args)) => {
             let span = |from: &str, to: &str| -> Result<Vec<Period>> {
                 months(parse_month(from)?, parse_month(to)?)
@@ -226,7 +262,7 @@ fn main() -> Result<()> {
         }
         Command::Data(DataCommand::Info { paths }) => {
             for path in paths {
-                print_info(&store::file_info(&path)?);
+                print_scan(&store::scan(&path, None)?);
             }
             Ok(())
         }

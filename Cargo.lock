@@ -2134,7 +2134,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "hex",
+ "serde",
  "serde_json",
+ "sha2 0.11.0",
  "tape-core",
  "tape-data",
  "tape-engine",
@@ -2143,6 +2146,8 @@ dependencies = [
  "tape-strategies",
  "tape-wasm",
  "tape-web",
+ "tempfile",
+ "zstd 0.14.0",
 ]
 
 [[package]]
