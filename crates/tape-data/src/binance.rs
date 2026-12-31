@@ -46,12 +46,92 @@ impl Period {
         }
     }
 
-    fn suffix(self) -> String {
+    /// As it appears in file names: `2024-01` or `2024-01-31`.
+    pub fn suffix(self) -> String {
         match self {
             Period::Month { year, month } => format!("{year:04}-{month:02}"),
             Period::Day { year, month, day } => format!("{year:04}-{month:02}-{day:02}"),
         }
     }
+}
+
+impl Period {
+    /// Reads a month or day written the way [`suffix`](Self::suffix) does.
+    pub fn parse(text: &str) -> Option<Self> {
+        let parts: Vec<&str> = text.split('-').collect();
+        let period = match parts[..] {
+            [y, m] => Period::Month {
+                year: y.parse().ok()?,
+                month: m.parse().ok()?,
+            },
+            [y, m, d] => Period::Day {
+                year: y.parse().ok()?,
+                month: m.parse().ok()?,
+                day: d.parse().ok()?,
+            },
+            _ => return None,
+        };
+        let (Period::Month { month, .. } | Period::Day { month, .. }) = period;
+        if !(1..=12).contains(&month) || period.suffix() != text {
+            return None;
+        }
+        if let Period::Day { year, month, day } = period {
+            let (from, to) = Period::Month { year, month }.window();
+            let days = (to - from).as_nanos() / TimeDelta::from_days(1).as_nanos();
+            if day == 0 || i64::from(day) > days {
+                return None;
+            }
+        }
+        Some(period)
+    }
+
+    /// The time covered: `[start, end)`.
+    pub fn window(self) -> (Timestamp, Timestamp) {
+        match self {
+            Period::Month { year, month } => {
+                let year = i64::from(year);
+                let end = if month == 12 {
+                    Timestamp::from_ymd(year + 1, 1, 1)
+                } else {
+                    Timestamp::from_ymd(year, month + 1, 1)
+                };
+                (Timestamp::from_ymd(year, month, 1), end)
+            }
+            Period::Day { year, month, day } => {
+                let start = Timestamp::from_ymd(i64::from(year), month, day);
+                (start, start + TimeDelta::from_days(1))
+            }
+        }
+    }
+}
+
+/// How long a bar at one of Binance's intervals is. `Ok(None)` for calendar
+/// months, which vary; an error for anything Binance doesn't publish.
+pub fn interval_length(interval: &str) -> Result<Option<TimeDelta>, String> {
+    Ok(Some(match interval {
+        "1s" => TimeDelta::from_secs(1),
+        "1m" => TimeDelta::from_mins(1),
+        "3m" => TimeDelta::from_mins(3),
+        "5m" => TimeDelta::from_mins(5),
+        "15m" => TimeDelta::from_mins(15),
+        "30m" => TimeDelta::from_mins(30),
+        "1h" => TimeDelta::from_hours(1),
+        "2h" => TimeDelta::from_hours(2),
+        "4h" => TimeDelta::from_hours(4),
+        "6h" => TimeDelta::from_hours(6),
+        "8h" => TimeDelta::from_hours(8),
+        "12h" => TimeDelta::from_hours(12),
+        "1d" => TimeDelta::from_days(1),
+        "3d" => TimeDelta::from_days(3),
+        "1w" => TimeDelta::from_days(7),
+        "1mo" => return Ok(None),
+        other => {
+            return Err(format!(
+                "unknown bar interval {other:?}; expected one of 1s, 1m, 3m, 5m, 15m, 30m, \
+                 1h, 2h, 4h, 6h, 8h, 12h, 1d, 3d, 1w or 1mo"
+            ));
+        }
+    }))
 }
 
 /// One file in the archive.
@@ -68,6 +148,30 @@ impl ArchiveFile {
             symbol: symbol.into().to_uppercase(),
             dataset,
             period,
+        }
+    }
+
+    /// The file a [`stem`](Self::stem) names, if it is one.
+    pub fn from_stem(stem: &str) -> Option<Self> {
+        let (symbol, rest) = stem.split_once('-')?;
+        let (dataset, period) = rest.split_once('-')?;
+        let dataset = match dataset {
+            "aggTrades" => Dataset::AggTrades,
+            interval => {
+                interval_length(interval).ok()?;
+                Dataset::Klines {
+                    interval: interval.to_owned(),
+                }
+            }
+        };
+        Some(Self::new(symbol, dataset, Period::parse(period)?))
+    }
+
+    /// Bar interval, for klines.
+    pub fn interval(&self) -> Option<&str> {
+        match &self.dataset {
+            Dataset::Klines { interval } => Some(interval),
+            Dataset::AggTrades => None,
         }
     }
 
@@ -122,13 +226,36 @@ pub fn parse_timestamp(raw: i64) -> (Timestamp, TimeDelta) {
     }
 }
 
+/// Columns that must be where they are expected, with the names Binance has
+/// used for them.
+type Header = &'static [(usize, &'static [&'static str])];
+
+const KLINE_HEADER: Header = &[
+    (0, &["open_time"]),
+    (1, &["open"]),
+    (2, &["high"]),
+    (3, &["low"]),
+    (4, &["close"]),
+    (5, &["volume"]),
+    (6, &["close_time"]),
+];
+
+const AGG_TRADE_HEADER: Header = &[
+    (0, &["agg_trade_id"]),
+    (1, &["price"]),
+    (2, &["quantity", "qty"]),
+    (5, &["transact_time", "timestamp"]),
+    (6, &["is_buyer_maker"]),
+];
+
 struct Rows<R: Read> {
     records: csv::StringRecordsIntoIter<R>,
     source_name: String,
+    header: Header,
 }
 
 impl<R: Read> Rows<R> {
-    fn new(reader: R, source_name: String) -> Self {
+    fn new(reader: R, source_name: String, header: Header) -> Self {
         let records = csv::ReaderBuilder::new()
             .has_headers(false)
             .flexible(true)
@@ -137,10 +264,21 @@ impl<R: Read> Rows<R> {
         Self {
             records,
             source_name,
+            header,
         }
     }
 
-    /// The next data row, skipping a header if the file has one.
+    fn is_header(&self, record: &csv::StringRecord) -> bool {
+        self.header.iter().all(|(index, names)| {
+            record.get(*index).is_some_and(|field| {
+                let field = field.trim().to_ascii_lowercase().replace(' ', "_");
+                names.contains(&field.as_str())
+            })
+        })
+    }
+
+    /// The next data row, skipping a header if the file has one. A first row
+    /// that is neither is an error: dropping it would hide a damaged file.
     fn next_row(&mut self) -> Option<Result<(u64, csv::StringRecord)>> {
         loop {
             let record = match self.records.next()? {
@@ -153,7 +291,16 @@ impl<R: Read> Rows<R> {
                 continue;
             }
             if line == 1 && first.parse::<i64>().is_err() {
-                continue;
+                if self.is_header(&record) {
+                    continue;
+                }
+                return Some(Err(self.error(
+                    line,
+                    format!(
+                        "neither data nor the expected header: {:?}",
+                        record.iter().collect::<Vec<_>>()
+                    ),
+                )));
             }
             return Some(Ok((line, record)));
         }
@@ -197,7 +344,7 @@ pub struct KlineReader<R: Read> {
 impl<R: Read> KlineReader<R> {
     pub fn new(reader: R, instrument: InstrumentId, source_name: impl Into<String>) -> Self {
         Self {
-            rows: Rows::new(reader, source_name.into()),
+            rows: Rows::new(reader, source_name.into(), KLINE_HEADER),
             instrument,
         }
     }
@@ -239,18 +386,29 @@ impl<R: Read> Iterator for KlineReader<R> {
 pub struct AggTradeReader<R: Read> {
     rows: Rows<R>,
     instrument: InstrumentId,
+    last_id: Option<i64>,
 }
 
 impl<R: Read> AggTradeReader<R> {
     pub fn new(reader: R, instrument: InstrumentId, source_name: impl Into<String>) -> Self {
         Self {
-            rows: Rows::new(reader, source_name.into()),
+            rows: Rows::new(reader, source_name.into(), AGG_TRADE_HEADER),
             instrument,
+            last_id: None,
         }
     }
 
-    fn parse(&self, line: u64, record: &csv::StringRecord) -> Result<Trade> {
+    fn parse(&mut self, line: u64, record: &csv::StringRecord) -> Result<Trade> {
         let rows = &self.rows;
+        // Ids only ever increase, so a repeat is a duplicated row. Prices,
+        // sizes and times can repeat legitimately.
+        let id: i64 = rows.field(record, line, 0, "trade id")?;
+        if let Some(last) = self.last_id
+            && id <= last
+        {
+            return Err(rows.error(line, format!("trade id {id} follows {last}")));
+        }
+        self.last_id = Some(id);
         let (ts, _) = parse_timestamp(rows.field(record, line, 5, "timestamp")?);
         let buyer_is_maker = match record.get(6).map(|s| s.trim().to_ascii_lowercase()) {
             Some(s) if s == "true" => true,
@@ -359,6 +517,61 @@ open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_vol
             "{message}"
         );
         assert!(message.contains("bad open"), "{message}");
+    }
+
+    #[test]
+    fn only_a_real_header_is_skipped() {
+        let first = |csv: &str| {
+            KlineReader::new(csv.as_bytes(), InstrumentId(1), "t")
+                .next()
+                .unwrap()
+        };
+        // A damaged first row used to disappear as if it were a header.
+        let damaged = format!("17040672o0000,1,1,1,1,1,1704067259999,0,0,0,0,0\n{KLINES_MS}");
+        let err = first(&damaged).unwrap_err().to_string();
+        assert!(
+            err.contains("line 1: neither data nor the expected header"),
+            "{err}"
+        );
+        // So did a header for some other layout.
+        let reordered = KLINES_US_WITH_HEADER.replace("open,high", "high,open");
+        assert!(first(&reordered).is_err());
+    }
+
+    #[test]
+    fn rejects_repeated_trades() {
+        let doubled = format!("{AGG_TRADES}{}\n", AGG_TRADES.lines().last().unwrap());
+        let err = AggTradeReader::new(doubled.as_bytes(), InstrumentId(7), "t")
+            .find_map(Result::err)
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("trade id 3229564459 follows 3229564459")
+        );
+    }
+
+    #[test]
+    fn stems_and_periods_read_back() {
+        for stem in ["BTCUSDT-1m-2024-01", "ETHUSDT-aggTrades-2024-03-09"] {
+            assert_eq!(ArchiveFile::from_stem(stem).unwrap().stem(), stem);
+        }
+        for bad in [
+            "BTCUSDT",
+            "BTCUSDT-7m-2024-01",
+            "BTCUSDT-1m-2024-13",
+            "BTCUSDT-1m-24-1",
+            "BTCUSDT-1m-2024-02-30",
+        ] {
+            assert_eq!(ArchiveFile::from_stem(bad), None, "{bad}");
+        }
+        let december = Period::parse("2023-12").unwrap();
+        assert_eq!(
+            december.window(),
+            (
+                Timestamp::from_ymd(2023, 12, 1),
+                Timestamp::from_ymd(2024, 1, 1)
+            )
+        );
     }
 
     #[test]

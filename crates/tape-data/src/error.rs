@@ -19,6 +19,25 @@ pub enum DataError {
         next: Timestamp,
     },
 
+    #[error("{source_name}: {message}")]
+    Invalid {
+        source_name: String,
+        message: String,
+    },
+
+    #[error("no data for {file}; run `{command}` first")]
+    Missing { file: String, command: String },
+
+    #[error(
+        "{path} doesn't match its published checksum (expected {expected}, got {actual}); \
+         delete it and fetch again"
+    )]
+    Corrupt {
+        path: PathBuf,
+        expected: String,
+        actual: String,
+    },
+
     #[error("checksum mismatch for {file}: expected {expected}, got {actual}")]
     Checksum {
         file: String,
