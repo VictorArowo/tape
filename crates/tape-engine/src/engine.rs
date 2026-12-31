@@ -6,21 +6,43 @@
 //! earlier. When they share a timestamp the market event goes first, so an
 //! order arriving at time `t` can never match a trade that printed at `t`.
 //!
+//! Events that share a timestamp (different instruments' bars closing
+//! together) are one step: every order is matched, every price is marked and
+//! equity is measured once, and only then does the strategy hear about any of
+//! it. Results therefore don't depend on the order instruments are listed in.
+//!
 //! Order fills follow these rules, from the moment an order arrives:
 //!
-//! - **Market orders** fill at the next event's price: a bar's open or the
-//!   next trade, moved against the order by the slippage setting.
-//! - **Limit orders** that cross the last price on arrival behave like
-//!   market orders capped at their limit. Otherwise they rest, and fill at
-//!   their limit price as a maker once the market trades through it (or
-//!   touches it, if the model allows that).
+//! - **Bars that were already under way** when an order arrived can't fill
+//!   it: the open, and possibly the high and low, are prices from before it
+//!   existed. The order waits for the next bar. `open_tolerance` says how
+//!   late an order may be and still get the open; without some allowance, 100
+//!   ms of latency would cost a whole bar. A cancel that arrives mid-bar
+//!   likewise can't undo a fill in that bar, since the bar doesn't say which
+//!   came first.
+//! - **At the open**, market orders and marketable limits fill at the open
+//!   (or at the next trade), moved against the order by the slippage
+//!   setting. Sells go before buys, so a sale can fund a purchase.
+//! - **During the bar**, resting limits and stops fill. Buys go before
+//!   sells, because nothing says a sale happened first, so its proceeds
+//!   can't be spent until the next step.
+//! - **Limit orders** treat slippage as half the spread: a bar's prices must
+//!   cross the limit by that much, whether the order is aggressive or
+//!   resting. Otherwise placing a limit at the last price would dodge the
+//!   cost of crossing the spread. Trades carry their own evidence, so on
+//!   trade data a resting order needs a print through (or, if the model
+//!   allows, at) its price.
 //! - **Stop orders** trigger when the market reaches the trigger price and
 //!   then fill like market orders. If a bar opens beyond the trigger, the
 //!   fill is at the open, not the trigger: gaps hurt.
-//! - Each bar's fills are capped at a share of its volume, and a resting
-//!   order can't fill more than the trade that crossed it.
+//! - **Immediate-or-cancel** orders get one look at the open and never rest.
+//! - Each bar's fills are capped at a share of its volume. On trade data, a
+//!   resting order can't fill more than the trade that crossed it, and when
+//!   the volume cap is on, neither can a market order: it works through
+//!   successive trades until it's done.
 //! - A fill that would overdraw cash, or sell more than is held on a
-//!   spot account, cancels the order instead.
+//!   spot account, cancels the order instead. Short positions must be fully
+//!   covered by equity when opened, and a run whose equity reaches zero stops.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -29,8 +51,8 @@ use std::error::Error;
 use thiserror::Error;
 
 use tape_core::{
-    Bar, Fill, Instrument, InstrumentId, Liquidity, MarketEvent, Money, OrderId, OrderRequest,
-    OrderType, Price, Qty, Side, TimeInForce, Timestamp, Trade,
+    Fill, Instrument, InstrumentId, Liquidity, MarketEvent, Money, OrderId, OrderRequest,
+    OrderType, Price, Qty, Side, TimeInForce, Timestamp,
 };
 
 use crate::config::{BacktestConfig, PPM};
@@ -60,6 +82,8 @@ pub enum EngineError {
         "strategy sent more than {MAX_COMMANDS_PER_INSTANT} commands at {0} without time advancing"
     )]
     RunawayStrategy(Timestamp),
+    #[error("account went bankrupt at {0}: equity reached zero with short positions open")]
+    Bankrupt(Timestamp),
     #[error("strategy aborted at {at}: {reason}")]
     StrategyAborted { at: Timestamp, reason: String },
 }
@@ -92,28 +116,31 @@ impl Backtest {
     {
         let mut run = Run::new(&self.config, &self.instruments);
         let mut events = events.into_iter();
-        let mut pull = |run: &Run<'_>| -> Result<Option<MarketEvent>, EngineError> {
+        let mut last_pulled: Option<Timestamp> = None;
+        let mut pull = || -> Result<Option<MarketEvent>, EngineError> {
             match events.next() {
                 None => Ok(None),
                 Some(Err(err)) => Err(EngineError::Data(err.into())),
                 Some(Ok(event)) => {
-                    if !run.instruments.contains_key(&event.instrument()) {
+                    if !self.instruments.contains_key(&event.instrument()) {
                         return Err(EngineError::UnknownInstrument(event.instrument()));
                     }
-                    if let Some((_, last)) = run.span
-                        && event.ts() < last
+                    if let Some(previous) = last_pulled
+                        && event.ts() < previous
                     {
                         return Err(EngineError::OutOfOrder {
-                            previous: last,
+                            previous,
                             next: event.ts(),
                         });
                     }
+                    last_pulled = Some(event.ts());
                     Ok(Some(event))
                 }
             }
         };
 
-        let mut next = pull(&run)?;
+        let mut next = pull()?;
+        let mut step: Vec<MarketEvent> = Vec::new();
         run.now = next.as_ref().map_or(Timestamp::EPOCH, MarketEvent::ts);
         run.callback(strategy, |s, ctx| s.on_start(ctx));
         run.check_abort()?;
@@ -135,8 +162,24 @@ impl Backtest {
                     run.process_command(strategy);
                 }
                 _ => {
-                    run.process_market(strategy, &event);
-                    next = pull(&run)?;
+                    let ts = event.ts();
+                    step.clear();
+                    step.push(event);
+                    next = pull()?;
+                    // Several prints of one instrument at one instant happened
+                    // in sequence, so a repeat starts a new step.
+                    while let Some(event) = next.take_if(|event| {
+                        event.ts() == ts
+                            && step.iter().all(|e| e.instrument() != event.instrument())
+                    }) {
+                        step.push(event);
+                        next = pull()?;
+                    }
+                    run.process_step(strategy, &step);
+                    if next.as_ref().is_none_or(|event| event.ts() > ts) {
+                        run.sample_equity(false);
+                        run.check_solvent()?;
+                    }
                 }
             }
             run.check_abort()?;
@@ -150,7 +193,7 @@ impl Backtest {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Mode {
-    /// Fills at the next event's price.
+    /// Fills at the next price: a bar's open, or the next trade.
     Taker,
     /// A limit order waiting for the market to come to it.
     Resting,
@@ -162,6 +205,10 @@ struct Working {
     request: OrderRequest,
     remaining: Qty,
     mode: Mode,
+    arrived_at: Timestamp,
+    /// A cancel that arrived while a bar was in progress. It applies once
+    /// that bar has had its chance to fill the order.
+    cancel_at: Option<Timestamp>,
 }
 
 enum Notice {
@@ -173,8 +220,19 @@ enum Notice {
 struct Capacity {
     /// Bar volume still available under the participation cap.
     bar_volume: Option<Qty>,
-    /// Trade quantity still available to resting orders.
+    /// Trade quantity still available.
     trade_qty: Option<Qty>,
+}
+
+impl Capacity {
+    fn take(&mut self, qty: Qty) {
+        for left in [&mut self.bar_volume, &mut self.trade_qty]
+            .into_iter()
+            .flatten()
+        {
+            *left = (*left - qty).max(Qty::ZERO);
+        }
+    }
 }
 
 struct Run<'a> {
@@ -183,6 +241,9 @@ struct Run<'a> {
     now: Timestamp,
     portfolio: Portfolio,
     marks: BTreeMap<InstrumentId, Price>,
+    /// When each instrument's latest bar closed, if its latest event was a
+    /// bar: the next one is then under way.
+    bar_closed: BTreeMap<InstrumentId, Timestamp>,
     open_orders: BTreeMap<OrderId, OpenOrder>,
     working: BTreeMap<OrderId, Working>,
     records: BTreeMap<OrderId, OrderRecord>,
@@ -211,6 +272,7 @@ impl<'a> Run<'a> {
             now: Timestamp::EPOCH,
             portfolio: Portfolio::new(config.initial_cash),
             marks: BTreeMap::new(),
+            bar_closed: BTreeMap::new(),
             open_orders: BTreeMap::new(),
             working: BTreeMap::new(),
             records: BTreeMap::new(),
@@ -343,13 +405,36 @@ impl<'a> Run<'a> {
             .expect("scheduled command exists")
         {
             Command::Submit(id, request) => self.arrive(id, request),
-            Command::Cancel(id) => {
-                if self.working.contains_key(&id) {
-                    self.cancel(id, CancelReason::Requested);
-                }
-            }
+            Command::Cancel(id) => self.request_cancel(id),
         }
         self.deliver(strategy);
+    }
+
+    /// Whether an order (or cancel) that arrived at `arrived` was too late for
+    /// a bar that opened at `open`.
+    fn missed_open(&self, arrived: Timestamp, open: Timestamp) -> bool {
+        arrived > open + self.config.execution.open_tolerance
+    }
+
+    fn request_cancel(&mut self, id: OrderId) {
+        let Some(w) = self.working.get(&id) else {
+            return;
+        };
+        // If a bar is in progress that could fill this order, whether the
+        // fill or the cancel came first is unknowable. Assume the fill did.
+        let exposed = self
+            .bar_closed
+            .get(&w.request.instrument)
+            .is_some_and(|&open| {
+                self.missed_open(self.now, open) && !self.missed_open(w.arrived_at, open)
+            });
+        if exposed {
+            let now = self.now;
+            let w = self.working.get_mut(&id).expect("working");
+            w.cancel_at.get_or_insert(now);
+        } else {
+            self.cancel(id, CancelReason::Requested);
+        }
     }
 
     /// Price used to estimate what an order will cost.
@@ -359,6 +444,92 @@ impl<'a> Run<'a> {
             OrderType::Stop { trigger } => Some(trigger),
             OrderType::Market => self.marks.get(&request.instrument).copied(),
         }
+    }
+
+    fn estimated_cost(&self, request: &OrderRequest, qty: Qty) -> Money {
+        let taker_ppm = self.config.execution.fees.taker_ppm;
+        self.reference_price(request).map_or(Money::ZERO, |price| {
+            (price * qty).mul_ratio(PPM + taker_ppm, PPM)
+        })
+    }
+
+    /// Quantity of an instrument already promised to working sell orders.
+    fn committed_sells(&self, instrument: InstrumentId) -> Qty {
+        self.working
+            .values()
+            .filter(|w| w.request.instrument == instrument && w.request.side == Side::Sell)
+            .map(|w| w.remaining)
+            .sum()
+    }
+
+    /// What market sells sent no later than `buy` should bring in. They fill
+    /// at the open, before any buy does, so a rotation can sell one holding
+    /// and buy another in one go. If a sale falls short, the fill-time cash
+    /// check still cancels the purchase.
+    fn expected_proceeds(&self, buy: OrderId) -> Money {
+        let sent = |id: &OrderId| self.records.get(id).map(|record| record.submitted_at);
+        let buy_sent = sent(&buy);
+        let execution = &self.config.execution;
+        let kept_ppm = PPM - execution.fees.taker_ppm - execution.slippage_ppm;
+        self.open_orders
+            .iter()
+            .filter(|(id, order)| {
+                order.request.side == Side::Sell
+                    && order.request.order_type == OrderType::Market
+                    && sent(id) <= buy_sent
+            })
+            .map(|(_, order)| {
+                let request = &order.request;
+                let held = self.portfolio.position(request.instrument);
+                let qty = order.remaining.min(held.max(Qty::ZERO));
+                self.reference_price(request)
+                    .map_or(Money::ZERO, |price| (price * qty).mul_ratio(kept_ppm, PPM))
+            })
+            .sum()
+    }
+
+    /// Opening a short needs equity to cover every short position in full.
+    fn check_short(&self, request: &OrderRequest) -> Result<(), RejectReason> {
+        let after = |instrument: InstrumentId| {
+            let extra = if instrument == request.instrument {
+                request.qty
+            } else {
+                Qty::ZERO
+            };
+            self.portfolio.position(instrument) - self.committed_sells(instrument) - extra
+        };
+        if !after(request.instrument).is_negative() {
+            return Ok(());
+        }
+        let price = |instrument: InstrumentId| {
+            self.marks.get(&instrument).copied().or_else(|| {
+                (instrument == request.instrument)
+                    .then(|| self.reference_price(request))
+                    .flatten()
+            })
+        };
+        let mut short = Money::ZERO;
+        for &instrument in self.instruments.keys() {
+            let qty = after(instrument);
+            if qty.is_negative() {
+                let price = price(instrument).ok_or(RejectReason::InsufficientCash)?;
+                short += price * -qty;
+            }
+        }
+        if short > self.portfolio.equity(&self.marks) {
+            return Err(RejectReason::InsufficientCash);
+        }
+        Ok(())
+    }
+
+    fn check_solvent(&self) -> Result<(), EngineError> {
+        if self.config.allow_short
+            && self.portfolio.positions().any(|(_, qty)| qty.is_negative())
+            && !self.portfolio.equity(&self.marks).is_positive()
+        {
+            return Err(EngineError::Bankrupt(self.now));
+        }
+        Ok(())
     }
 
     fn validate(&self, id: OrderId, request: &OrderRequest) -> Result<Mode, RejectReason> {
@@ -375,45 +546,33 @@ impl<'a> Run<'a> {
             return Err(RejectReason::InvalidPrice);
         }
 
-        let others = || {
-            self.working
-                .iter()
-                .filter(move |(other, w)| {
-                    **other != id && w.request.instrument == request.instrument
-                })
-                .map(|(_, w)| w)
-        };
         match request.side {
-            Side::Sell if !self.config.allow_short => {
-                let committed: Qty = others()
-                    .filter(|w| w.request.side == Side::Sell)
-                    .map(|w| w.remaining)
-                    .sum();
-                if request.qty > self.portfolio.position(request.instrument) - committed {
+            Side::Sell if self.config.allow_short => self.check_short(request)?,
+            Side::Sell => {
+                let held = self.portfolio.position(request.instrument);
+                if request.qty > held - self.committed_sells(request.instrument) {
                     return Err(RejectReason::InsufficientPosition);
                 }
             }
             Side::Buy => {
-                let fees = &self.config.execution.fees;
-                let estimate = |request: &OrderRequest, qty: Qty| {
-                    self.reference_price(request).map_or(Money::ZERO, |price| {
-                        (price * qty).mul_ratio(PPM + fees.taker_ppm, PPM)
-                    })
-                };
-                let reserved: Money = others()
+                let reserved: Money = self
+                    .working
+                    .values()
                     .filter(|w| w.request.side == Side::Buy)
-                    .map(|w| estimate(&w.request, w.remaining))
+                    .map(|w| self.estimated_cost(&w.request, w.remaining))
                     .sum();
-                if estimate(request, request.qty) > self.portfolio.cash() - reserved {
+                let available = self.portfolio.cash() + self.expected_proceeds(id) - reserved;
+                if self.estimated_cost(request, request.qty) > available {
                     return Err(RejectReason::InsufficientCash);
                 }
             }
-            Side::Sell => {}
         }
 
         Ok(match request.order_type {
             OrderType::Market => Mode::Taker,
             OrderType::Stop { .. } => Mode::StopPending,
+            // Gets one look at the next price; it never rests.
+            OrderType::Limit { .. } if request.time_in_force == TimeInForce::Ioc => Mode::Taker,
             OrderType::Limit { price } => {
                 let marketable =
                     self.marks
@@ -448,6 +607,8 @@ impl<'a> Run<'a> {
                         remaining: request.qty,
                         request,
                         mode,
+                        arrived_at: self.now,
+                        cancel_at: None,
                     },
                 );
                 self.notices
@@ -456,54 +617,129 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn process_market(&mut self, strategy: &mut dyn Strategy, event: &MarketEvent) {
-        self.now = event.ts();
-        self.events += 1;
+    /// Handles everything that became known at one instant: at most one
+    /// event per instrument.
+    fn process_step(&mut self, strategy: &mut dyn Strategy, step: &[MarketEvent]) {
+        self.now = step[0].ts();
+        self.events += step.len() as u64;
         self.span = Some(match self.span {
             None => (self.now, self.now),
             Some((first, _)) => (first, self.now),
         });
 
-        let instrument_id = event.instrument();
-        let instrument = &self.instruments[&instrument_id];
-        let execution = &self.config.execution;
-        let mut capacity = match event {
+        if !self.working.is_empty() {
+            self.match_orders(step);
+        }
+
+        for event in step {
+            let instrument = event.instrument();
+            match event {
+                MarketEvent::Bar(bar) => {
+                    self.marks.insert(instrument, bar.close);
+                    self.bar_closed.insert(instrument, bar.close_ts);
+                }
+                MarketEvent::Trade(trade) => {
+                    self.marks.insert(instrument, trade.price);
+                    self.bar_closed.remove(&instrument);
+                }
+            }
+        }
+
+        self.deliver(strategy);
+        for event in step {
+            self.callback(strategy, |s, ctx| s.on_market(ctx, event));
+        }
+        self.callback(strategy, |s, ctx| s.on_step(ctx, step));
+    }
+
+    fn match_orders(&mut self, step: &[MarketEvent]) {
+        let mut capacity: Vec<Capacity> = step.iter().map(|event| self.capacity(event)).collect();
+
+        // Which orders this step can touch, and with which event.
+        let mut eligible: Vec<(OrderId, usize)> = Vec::new();
+        let mut withdrawn: Vec<OrderId> = Vec::new();
+        for (&id, w) in &self.working {
+            let Some(at) = step
+                .iter()
+                .position(|e| e.instrument() == w.request.instrument)
+            else {
+                continue;
+            };
+            let (missed, cancelled_first) = match &step[at] {
+                MarketEvent::Bar(bar) => (
+                    self.missed_open(w.arrived_at, bar.open_ts),
+                    w.cancel_at
+                        .is_some_and(|ts| !self.missed_open(ts, bar.open_ts)),
+                ),
+                MarketEvent::Trade(_) => (false, w.cancel_at.is_some()),
+            };
+            if cancelled_first {
+                withdrawn.push(id);
+            } else if !missed {
+                eligible.push((id, at));
+            }
+        }
+        for id in withdrawn {
+            self.cancel(id, CancelReason::Requested);
+        }
+
+        let side_of = |run: &Self, id: &OrderId| run.working.get(id).map(|w| w.request.side);
+        // At the open: sells fund buys.
+        for side in [Side::Sell, Side::Buy] {
+            for (id, at) in &eligible {
+                if side_of(self, id) == Some(side)
+                    && let Some((price, liquidity)) = self.open_fill(*id, &step[*at])
+                {
+                    self.execute(*id, &step[*at], price, liquidity, &mut capacity[*at]);
+                }
+            }
+        }
+        // During the bar: the order of events is unknown, so buys can't
+        // spend what sells bring in.
+        for side in [Side::Buy, Side::Sell] {
+            for (id, at) in &eligible {
+                if side_of(self, id) == Some(side)
+                    && let Some((price, liquidity)) = self.later_fill(*id, &step[*at])
+                {
+                    self.execute(*id, &step[*at], price, liquidity, &mut capacity[*at]);
+                }
+            }
+        }
+
+        for (id, at) in eligible {
+            let Some(w) = self.working.get(&id) else {
+                continue;
+            };
+            // A market order on trade data keeps taking the next print.
+            let keeps_sweeping = matches!(step[at], MarketEvent::Trade(_))
+                && w.request.order_type == OrderType::Market;
+            if w.cancel_at.is_some() {
+                self.cancel(id, CancelReason::Requested);
+            } else if w.request.time_in_force == TimeInForce::Ioc
+                && w.mode == Mode::Taker
+                && !keeps_sweeping
+            {
+                self.cancel(id, CancelReason::ImmediateOrCancel);
+            }
+        }
+    }
+
+    fn capacity(&self, event: &MarketEvent) -> Capacity {
+        let lot = self.instruments[&event.instrument()].lot_size;
+        match event {
             MarketEvent::Bar(bar) => Capacity {
-                bar_volume: execution
+                bar_volume: self
+                    .config
+                    .execution
                     .max_bar_participation_ppm
-                    .map(|ppm| round_down(bar.volume.mul_ratio(ppm, PPM), instrument.lot_size)),
+                    .map(|ppm| round_down(bar.volume.mul_ratio(ppm, PPM), lot)),
                 trade_qty: None,
             },
             MarketEvent::Trade(trade) => Capacity {
                 bar_volume: None,
                 trade_qty: Some(trade.qty),
             },
-        };
-
-        let ids: Vec<OrderId> = self
-            .working
-            .iter()
-            .filter(|(_, w)| w.request.instrument == instrument_id)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            self.match_order(id, event, &mut capacity);
-            if let Some(w) = self.working.get(&id)
-                && w.request.time_in_force == TimeInForce::Ioc
-            {
-                self.cancel(id, CancelReason::ImmediateOrCancel);
-            }
         }
-
-        let mark = match event {
-            MarketEvent::Bar(bar) => bar.close,
-            MarketEvent::Trade(trade) => trade.price,
-        };
-        self.marks.insert(instrument_id, mark);
-        self.sample_equity(false);
-
-        self.deliver(strategy);
-        self.callback(strategy, |s, ctx| s.on_market(ctx, event));
     }
 
     fn sample_equity(&mut self, force: bool) {
@@ -535,82 +771,64 @@ impl<'a> Run<'a> {
         moved.max(tick)
     }
 
-    /// Where, if anywhere, an order fills against one event.
-    fn fill_price(
-        &mut self,
-        id: OrderId,
-        event: &MarketEvent,
-        tick: Price,
-    ) -> Option<(Price, Liquidity)> {
-        let through_only = self.config.execution.require_trade_through;
-        let w = &self.working[&id];
-        let (side, mode, order_type) = (w.request.side, w.mode, w.request.order_type);
-        let buy = side == Side::Buy;
-
-        // The price a taker order would get, capped at its limit if it has one.
-        let taker = |run: &Self, base: Price| -> Option<Price> {
-            let price = run.slipped(base, side, tick);
-            match order_type {
-                OrderType::Limit { price: limit } => {
-                    let within = |p: Price| if buy { p <= limit } else { p >= limit };
-                    if within(price) {
-                        Some(price)
-                    } else if within(base) {
-                        Some(limit)
-                    } else {
-                        None
-                    }
-                }
-                _ => Some(price),
-            }
-        };
-        let resting = |limit: Price| -> Option<Price> {
-            let crossed = match event {
-                MarketEvent::Bar(Bar { low, high, .. }) => {
-                    if buy {
-                        *low < limit || (!through_only && *low == limit)
-                    } else {
-                        *high > limit || (!through_only && *high == limit)
-                    }
-                }
-                MarketEvent::Trade(Trade {
-                    price, aggressor, ..
-                }) => {
-                    let through = if buy { *price < limit } else { *price > limit };
-                    let touched = *price == limit && *aggressor == side.opposite();
-                    through || (!through_only && touched)
-                }
-            };
-            crossed.then_some(limit)
-        };
-        let open = match event {
+    /// The price at which an aggressive order fills when an event begins, if
+    /// it does.
+    fn open_fill(&mut self, id: OrderId, event: &MarketEvent) -> Option<(Price, Liquidity)> {
+        let w = self.working.get(&id)?;
+        if w.mode != Mode::Taker {
+            return None;
+        }
+        let tick = self.instruments[&event.instrument()].tick_size;
+        let base = match event {
             MarketEvent::Bar(bar) => bar.open,
             MarketEvent::Trade(trade) => trade.price,
         };
-
-        match mode {
-            Mode::Taker => {
-                if let Some(price) = taker(self, open) {
-                    return Some((price, Liquidity::Taker));
+        let price = self.slipped(base, w.request.side, tick);
+        if let OrderType::Limit { price: limit } = w.request.order_type {
+            let outside = match w.request.side {
+                Side::Buy => price > limit,
+                Side::Sell => price < limit,
+            };
+            if outside {
+                // The market is beyond the limit, so the order joins the book.
+                if w.request.time_in_force == TimeInForce::Gtc {
+                    self.working.get_mut(&id).expect("working").mode = Mode::Resting;
                 }
-                // The market moved away from a marketable limit before it
-                // arrived; from here on it rests in the book.
-                let OrderType::Limit { price: limit } = order_type else {
-                    unreachable!("only limit orders can fail to fill as takers")
-                };
-                self.working.get_mut(&id).expect("working").mode = Mode::Resting;
-                resting(limit).map(|price| (price, Liquidity::Maker))
+                return None;
             }
-            Mode::Resting => {
-                let OrderType::Limit { price: limit } = order_type else {
-                    unreachable!("only limit orders rest")
+        }
+        Some((price, Liquidity::Taker))
+    }
+
+    /// The price at which a waiting order fills after an event has begun, if
+    /// it does.
+    fn later_fill(&mut self, id: OrderId, event: &MarketEvent) -> Option<(Price, Liquidity)> {
+        let w = self.working.get(&id)?;
+        let side = w.request.side;
+        let buy = side == Side::Buy;
+        let tick = self.instruments[&event.instrument()].tick_size;
+        match (w.mode, w.request.order_type) {
+            (Mode::Resting, OrderType::Limit { price: limit }) => {
+                let through_only = self.config.execution.require_trade_through;
+                let crossed = match event {
+                    MarketEvent::Bar(bar) => {
+                        let best = self.slipped(if buy { bar.low } else { bar.high }, side, tick);
+                        let through = if buy { best < limit } else { best > limit };
+                        through || (!through_only && best == limit)
+                    }
+                    MarketEvent::Trade(trade) => {
+                        let through = if buy {
+                            trade.price < limit
+                        } else {
+                            trade.price > limit
+                        };
+                        let touched = trade.price == limit && trade.aggressor == side.opposite();
+                        through || (!through_only && touched)
+                    }
                 };
-                resting(limit).map(|price| (price, Liquidity::Maker))
+                crossed.then_some((limit, Liquidity::Maker))
             }
-            Mode::StopPending => {
-                let OrderType::Stop { trigger } = order_type else {
-                    unreachable!("only stop orders wait for a trigger")
-                };
+            (Mode::StopPending, OrderType::Stop { trigger }) => {
                 let (triggered, base) = match event {
                     MarketEvent::Bar(bar) if buy => (bar.high >= trigger, bar.open.max(trigger)),
                     MarketEvent::Bar(bar) => (bar.low <= trigger, bar.open.min(trigger)),
@@ -620,18 +838,25 @@ impl<'a> Run<'a> {
                 if !triggered {
                     return None;
                 }
+                let price = self.slipped(base, side, tick);
                 self.working.get_mut(&id).expect("working").mode = Mode::Taker;
-                Some((self.slipped(base, side, tick), Liquidity::Taker))
+                Some((price, Liquidity::Taker))
             }
+            _ => None,
         }
     }
 
-    fn match_order(&mut self, id: OrderId, event: &MarketEvent, capacity: &mut Capacity) {
-        let instrument = &self.instruments[&event.instrument()];
-        let (tick, lot) = (instrument.tick_size, instrument.lot_size);
-        let Some((price, liquidity)) = self.fill_price(id, event, tick) else {
-            return;
-        };
+    /// Fills as much of an order as the event's volume and the account allow.
+    fn execute(
+        &mut self,
+        id: OrderId,
+        event: &MarketEvent,
+        price: Price,
+        liquidity: Liquidity,
+        capacity: &mut Capacity,
+    ) {
+        let lot = self.instruments[&event.instrument()].lot_size;
+        let volume_limited = self.config.execution.max_bar_participation_ppm.is_some();
 
         let w = &self.working[&id];
         let side = w.request.side;
@@ -639,7 +864,7 @@ impl<'a> Run<'a> {
         if let Some(volume) = capacity.bar_volume {
             qty = qty.min(volume);
         }
-        if liquidity == Liquidity::Maker
+        if (liquidity == Liquidity::Maker || volume_limited)
             && let Some(available) = capacity.trade_qty
         {
             qty = qty.min(available);
@@ -677,14 +902,7 @@ impl<'a> Run<'a> {
             liquidity,
         };
         self.portfolio.apply(&fill);
-        if let Some(volume) = &mut capacity.bar_volume {
-            *volume -= qty;
-        }
-        if liquidity == Liquidity::Maker
-            && let Some(available) = &mut capacity.trade_qty
-        {
-            *available -= qty;
-        }
+        capacity.take(qty);
 
         let w = self.working.get_mut(&id).expect("working");
         w.remaining -= qty;
@@ -711,9 +929,16 @@ impl<'a> Run<'a> {
                 self.cancel(id, CancelReason::EndOfData);
             }
         }
-        let ids: Vec<OrderId> = self.working.keys().copied().collect();
-        for id in ids {
-            self.cancel(id, CancelReason::EndOfData);
+        let ids: Vec<(OrderId, CancelReason)> = self
+            .working
+            .iter()
+            .map(|(id, w)| match w.cancel_at {
+                Some(_) => (*id, CancelReason::Requested),
+                None => (*id, CancelReason::EndOfData),
+            })
+            .collect();
+        for (id, reason) in ids {
+            self.cancel(id, reason);
         }
         self.sample_equity(true);
         self.deliver(strategy);

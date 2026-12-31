@@ -117,6 +117,7 @@ fn execution(e: &Execution) -> Result<ExecutionModel, String> {
         slippage_ppm: ppm(slippage),
         max_bar_participation_ppm: Some((participation * 10_000.0).round() as i64),
         require_trade_through: !e.fill_on_touch,
+        ..ExecutionModel::realistic()
     })
 }
 

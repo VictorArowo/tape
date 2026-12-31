@@ -36,18 +36,34 @@ impl FeeModel {
     }
 }
 
+fn default_open_tolerance() -> TimeDelta {
+    TimeDelta::from_secs(1)
+}
+
 /// How the simulated exchange treats orders.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionModel {
     /// Time between a strategy sending an order (or cancel) and the
     /// exchange acting on it.
+    ///
+    /// On bar data, latency shorter than `open_tolerance` changes nothing: a
+    /// bar doesn't say what the price did within it.
     pub latency: TimeDelta,
+    /// How long after a bar opens an order may arrive and still trade
+    /// against it, treating the open as the price it found. Anything later
+    /// waits for the next bar. Without this rule, an order could buy at an
+    /// open that was already history when it was sent.
+    #[serde(default = "default_open_tolerance")]
+    pub open_tolerance: TimeDelta,
     pub fees: FeeModel,
     /// Adverse price move applied to every taker fill, in ppm of price. A
-    /// stand-in for crossing the spread and moving the book.
+    /// stand-in for crossing the spread and moving the book. On bar data the
+    /// market must also cross a limit order's price by this much to fill it.
     pub slippage_ppm: i64,
     /// Largest share of a bar's volume, in ppm, that all of the strategy's
-    /// orders together can fill within that bar. `None` means unlimited.
+    /// orders together can fill within that bar. On trade data, setting this
+    /// limits market orders to the size of each trade. `None` means
+    /// unlimited.
     pub max_bar_participation_ppm: Option<i64>,
     /// When true, a resting limit order fills only if the market trades
     /// through its price. When false, touching the price is enough, which
@@ -60,6 +76,7 @@ impl ExecutionModel {
     pub fn naive() -> Self {
         Self {
             latency: TimeDelta::ZERO,
+            open_tolerance: default_open_tolerance(),
             fees: FeeModel::ZERO,
             slippage_ppm: 0,
             max_bar_participation_ppm: None,
@@ -71,6 +88,7 @@ impl ExecutionModel {
     pub fn realistic() -> Self {
         Self {
             latency: TimeDelta::from_millis(100),
+            open_tolerance: default_open_tolerance(),
             fees: FeeModel::BINANCE_SPOT,
             slippage_ppm: 200,
             max_bar_participation_ppm: Some(100_000),
@@ -90,7 +108,8 @@ pub struct BacktestConfig {
     pub initial_cash: Money,
     pub execution: ExecutionModel,
     /// Allow selling more than you hold. Spot accounts can't, so the
-    /// default is false.
+    /// default is false. Shorts must be fully covered by equity when opened;
+    /// borrowing costs and margin calls aren't modelled.
     pub allow_short: bool,
     /// How often equity is recorded for the equity curve and statistics.
     pub equity_interval: TimeDelta,
