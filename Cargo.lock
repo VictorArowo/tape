@@ -2212,6 +2212,14 @@ dependencies = [
  "serde",
  "tape-core",
  "tape-engine",
+ "tape-stats",
+]
+
+[[package]]
+name = "tape-stats"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
