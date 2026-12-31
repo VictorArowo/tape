@@ -6,3 +6,4 @@
 .env
 /web/dist
 site/engine/check.html
+site/engine/attacks.js
